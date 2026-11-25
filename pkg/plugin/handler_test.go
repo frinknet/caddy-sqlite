@@ -37,7 +37,7 @@ func newTestEngine(t *testing.T, profile database.Profile) *Engine {
 	var (
 		attaches []database.Attach
 		writable []string
-		dbs      []*DBConfig
+		dbs      []*AttachConfig
 	)
 	for _, s := range schemas {
 		db, err := database.OpenDB(context.Background(), database.OpenConfig{Path: s.path})
@@ -54,7 +54,7 @@ func newTestEngine(t *testing.T, profile database.Profile) *Engine {
 		if !readOnly {
 			writable = append(writable, s.name)
 		}
-		dbs = append(dbs, &DBConfig{Name: s.name, Path: s.path, ReadOnly: readOnly})
+		dbs = append(dbs, &AttachConfig{Name: s.name, Path: s.path, ReadOnly: readOnly})
 	}
 
 	cluster, err := database.OpenCluster(context.Background(), attaches, writable, profile, nil)
@@ -63,14 +63,31 @@ func newTestEngine(t *testing.T, profile database.Profile) *Engine {
 	}
 	t.Cleanup(func() { cluster.Close() })
 
-	return &Engine{engine: EngineConfig{
-		BatchSize:    profile.BatchSize,
-		BatchTimeout: profile.BatchTimeout,
-		CacheTTL:     profile.CacheTTL,
-		CacheMax:     profile.CacheMax,
-		Timeout:      profile.Timeout,
-	}, dbs: dbs, cluster: cluster, log: zap.NewNop()}
+	runtime := &clusterRuntime{name: defaultCluster, dbs: dbs, cluster: cluster}
+	m := &Engine{
+		engine: EngineConfig{
+			BatchSize:    profile.BatchSize,
+			BatchTimeout: profile.BatchTimeout,
+			CacheTTL:     profile.CacheTTL,
+			CacheMax:     profile.CacheMax,
+			Timeout:      profile.Timeout,
+		},
+		log:      zap.NewNop(),
+		clusters: map[string]*clusterRuntime{defaultCluster: runtime},
+		fallback: runtime,
+		byName:   map[string]*clusterRuntime{},
+	}
+	m.order = append(m.order, runtime)
+	for _, cfg := range dbs {
+		if cfg.Name != database.ScratchSchema {
+			m.byName[cfg.Name] = runtime
+		}
+	}
+	return m
 }
+
+// testSite returns the runtime newTestEngine's handlers resolve to.
+func (e *Engine) testSite() *clusterRuntime { return e.fallback }
 
 func testProfile() database.Profile {
 	return database.Profile{
@@ -90,7 +107,7 @@ func parseHandler(t *testing.T, body string) (*SQLite, error) {
 
 func newHandler(t *testing.T, engine *Engine, query string, binds []Bind, output string) *SQLite {
 	t.Helper()
-	m := &SQLite{Query: query, Binds: binds, Output: output, engine: engine, log: zap.NewNop()}
+	m := &SQLite{Query: query, Binds: binds, Output: output, engine: engine, site: engine.testSite(), log: zap.NewNop()}
 	if err := m.parseBinds(); err != nil {
 		t.Fatalf("parseBinds: %v", err)
 	}
@@ -346,16 +363,16 @@ func TestHandlerSchemaNamesAreCaseInsensitive(t *testing.T) {
 		{`INSERT INTO app.notes (body) VALUES ('x')`, "app"},
 		{`INSERT INTO "APP".notes (body) VALUES ('x')`, "app"},
 		{`INSERT INTO App.notes (body) VALUES ('x')`, "app"},
-		{`INSERT INTO main.hits (path) VALUES ('/x')`, "main"},
-		{`INSERT INTO MAIN.hits (path) VALUES ('/x')`, "main"},
+		{`INSERT INTO temp.hits (path) VALUES ('/x')`, "temp"},
+		{`INSERT INTO TEMP.hits (path) VALUES ('/x')`, "temp"},
 	}
 	for _, c := range cases {
-		m := &SQLite{Query: c.query, engine: engine, log: zap.NewNop()}
+		m := &SQLite{Query: c.query, engine: engine, site: engine.testSite(), log: zap.NewNop()}
 		schema, err := m.writeSchema()
 		if err != nil {
 			t.Fatalf("%s: writeSchema: %v", c.query, err)
 		}
-		canonical, ok := engine.CanonicalSchema(schema)
+		canonical, ok := engine.testSite().CanonicalSchema(schema)
 		if !ok {
 			t.Fatalf("%s: %q is not declared", c.query, schema)
 		}
@@ -364,7 +381,7 @@ func TestHandlerSchemaNamesAreCaseInsensitive(t *testing.T) {
 		}
 	}
 
-	if _, ok := engine.CanonicalSchema("nope"); ok {
+	if _, ok := engine.testSite().CanonicalSchema("nope"); ok {
 		t.Fatal("an undeclared schema must not resolve")
 	}
 }
@@ -377,7 +394,7 @@ func TestHandlerWriteSchema(t *testing.T) {
 		err    bool
 	}{
 		{"qualified", `INSERT INTO app.notes (body) VALUES ('x')`, "app", false},
-		{"scratch", `INSERT INTO main.hits (path) VALUES ('/x')`, "main", false},
+		{"scratch", `INSERT INTO temp.hits (path) VALUES ('/x')`, "temp", false},
 		{"update", `UPDATE app.notes SET body = 'y' WHERE id = 1`, "app", false},
 		{"delete", `DELETE FROM media.assets WHERE id = 1`, "media", false},
 		{"unqualified", `INSERT INTO notes (body) VALUES ('x')`, "", true},
@@ -464,7 +481,7 @@ func TestHandlerRespondReads(t *testing.T) {
 	engine := newTestEngine(t, testProfile())
 	m := newHandler(t, engine, `SELECT id, body FROM app.notes ORDER BY id`, nil, "json")
 
-	if _, err := engine.Cluster().WriteStmt(context.Background(), "app",
+	if _, err := engine.testSite().Cluster().WriteStmt(context.Background(), "app",
 		`INSERT INTO app.notes (body) VALUES ('one'), ('two')`, nil, false); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -502,7 +519,7 @@ func TestHandlerRespondWriteAndStatus(t *testing.T) {
 	}
 
 	var n int
-	if err := engine.Cluster().Anchor().QueryRow(`SELECT COUNT(*) FROM app.notes`).Scan(&n); err != nil {
+	if err := engine.testSite().Cluster().Anchor().QueryRow(`SELECT COUNT(*) FROM app.notes`).Scan(&n); err != nil {
 		t.Fatalf("count: %v", err)
 	}
 	if n != 1 {
@@ -536,7 +553,7 @@ func TestHandlerRespondNoneStillRunsTheStatement(t *testing.T) {
 		[]Bind{{Name: "1", Value: "{http.request.uri.query.id}"}}, "none")
 	m.Status = 204
 
-	if _, err := engine.Cluster().WriteStmt(context.Background(), "app",
+	if _, err := engine.testSite().Cluster().WriteStmt(context.Background(), "app",
 		`INSERT INTO app.notes (body) VALUES ('doomed')`, nil, false); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -552,7 +569,7 @@ func TestHandlerRespondNoneStillRunsTheStatement(t *testing.T) {
 	}
 
 	var n int
-	if err := engine.Cluster().Anchor().QueryRow(`SELECT COUNT(*) FROM app.notes`).Scan(&n); err != nil {
+	if err := engine.testSite().Cluster().Anchor().QueryRow(`SELECT COUNT(*) FROM app.notes`).Scan(&n); err != nil {
 		t.Fatalf("count: %v", err)
 	}
 	if n != 0 {
@@ -582,7 +599,7 @@ func TestHandlerReadOnlySchemaIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("writeSchema: %v", err)
 	}
-	if engine.Cluster().Writable(schema) {
+	if engine.testSite().Cluster().Writable(schema) {
 		t.Fatal("ro schema must not be writable")
 	}
 }
@@ -590,12 +607,12 @@ func TestHandlerReadOnlySchemaIsRejected(t *testing.T) {
 func TestHandlerUnknownSchemaIsRejected(t *testing.T) {
 	engine := newTestEngine(t, testProfile())
 
-	m := &SQLite{Query: `INSERT INTO nope.t (x) VALUES (1)`, engine: engine, log: zap.NewNop()}
+	m := &SQLite{Query: `INSERT INTO nope.t (x) VALUES (1)`, engine: engine, site: engine.testSite(), log: zap.NewNop()}
 	schema, err := m.writeSchema()
 	if err != nil {
 		t.Fatalf("writeSchema: %v", err)
 	}
-	if _, ok := engine.DBConfig(schema); ok {
+	if _, ok := engine.testSite().AttachConfig(schema); ok {
 		t.Fatal("nope should not be declared")
 	}
 }
@@ -697,7 +714,7 @@ func TestHandlerContinuePassesThrough(t *testing.T) {
 
 	m.wg.Wait()
 	var n int
-	if err := engine.Cluster().Anchor().QueryRow(`SELECT COUNT(*) FROM app.notes`).Scan(&n); err != nil {
+	if err := engine.testSite().Cluster().Anchor().QueryRow(`SELECT COUNT(*) FROM app.notes`).Scan(&n); err != nil {
 		t.Fatalf("count: %v", err)
 	}
 	if n != 1 {
@@ -723,7 +740,7 @@ func TestHandlerCachedReadServedUntilWrite(t *testing.T) {
 	engine := newTestEngine(t, testProfile())
 	m := newHandler(t, engine, `SELECT COUNT(*) AS n FROM app.notes`, nil, "json")
 
-	if _, err := engine.Cluster().WriteStmt(context.Background(), "app",
+	if _, err := engine.testSite().Cluster().WriteStmt(context.Background(), "app",
 		`INSERT INTO app.notes (body) VALUES ('a')`, nil, false); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -733,7 +750,7 @@ func TestHandlerCachedReadServedUntilWrite(t *testing.T) {
 	}
 
 	// A write through the cluster invalidates the cached read.
-	if _, err := engine.Cluster().WriteStmt(context.Background(), "app",
+	if _, err := engine.testSite().Cluster().WriteStmt(context.Background(), "app",
 		`INSERT INTO app.notes (body) VALUES ('b')`, nil, false); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -843,6 +860,10 @@ func newBenchEngine(b *testing.B) *Engine {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { cluster.Close() })
-	return &Engine{engine: EngineConfig{BatchSize: 128, BatchTimeout: time.Millisecond, CacheTTL: time.Minute, CacheMax: 64},
-		dbs: []*DBConfig{{Name: "app", Path: path}}, cluster: cluster, log: zap.NewNop()}
+	runtime := &clusterRuntime{name: defaultCluster, dbs: []*AttachConfig{{Name: "app", Path: path}}, cluster: cluster}
+	m := &Engine{engine: EngineConfig{BatchSize: 128, BatchTimeout: time.Millisecond, CacheTTL: time.Minute, CacheMax: 64},
+		log: zap.NewNop(), clusters: map[string]*clusterRuntime{defaultCluster: runtime}, fallback: runtime,
+		byName: map[string]*clusterRuntime{"app": runtime}}
+	m.order = append(m.order, runtime)
+	return m
 }

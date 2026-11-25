@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"go.uber.org/zap"
 )
 
 func parseGlobal(t *testing.T, body string) (*pendingConfig, error) {
 	t.Helper()
+	takeClusters()
 	d := caddyfile.NewTestDispenser(body)
 	if _, err := ParseGlobalOption(d, nil); err != nil {
 		return nil, err
@@ -25,7 +27,9 @@ func parseGlobal(t *testing.T, body string) (*pendingConfig, error) {
 
 func TestParseGlobalDefaults(t *testing.T) {
 	p, err := parseGlobal(t, `sqlite {
-	db app /var/lib/caddy/app.db
+	database main {
+		attach app /var/lib/caddy/app.db
+	}
 }`)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -42,11 +46,16 @@ func TestParseGlobalDefaults(t *testing.T) {
 	if p.engine.Timeout != 0 {
 		t.Fatalf("timeout = %s, want disabled by default", p.engine.Timeout)
 	}
-	if len(p.dbs) != 1 || p.dbs[0].Name != "app" || p.dbs[0].Path != "/var/lib/caddy/app.db" {
-		t.Fatalf("dbs = %+v", p.dbs)
+	decls := takeClusters()
+	if len(decls) != 1 || len(decls[0].dbs) != 1 {
+		t.Fatalf("clusters = %+v", decls)
 	}
-	if p.dbs[0].ReadOnly {
-		t.Fatal("db should be writable by default")
+	attach := decls[0].dbs[0]
+	if attach.Name != "app" || attach.Path != "/var/lib/caddy/app.db" {
+		t.Fatalf("attach = %+v", attach)
+	}
+	if attach.ReadOnly {
+		t.Fatal("attach should be writable by default")
 	}
 }
 
@@ -58,7 +67,9 @@ func TestParseGlobalEngineKnobs(t *testing.T) {
 	cache_max     64
 	timeout       2s
 
-	db app /tmp/app.db
+	database main {
+		attach app /tmp/app.db
+	}
 }`)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -75,28 +86,32 @@ func TestParseGlobalEngineKnobs(t *testing.T) {
 }
 
 func TestParseGlobalDBOptions(t *testing.T) {
-	p, err := parseGlobal(t, `sqlite {
-	db app /var/lib/caddy/app.db {
-		migrate  /srv/www/migrations
-		optimize 24h
-		backup {
-			schedule 0 3 * * *
-			dir      /srv/backups
-			retain   7
+	_, err := parseGlobal(t, `sqlite {
+	database main {
+		attach app /var/lib/caddy/app.db {
+			migrate  /srv/www/migrations
+			optimize 24h
+			backup {
+				schedule 0 3 * * *
+				dir      /srv/backups
+				retain   7
+			}
 		}
-	}
 
-	db media /srv/media.db {
-		readonly
+		attach media /srv/media.db {
+			readonly
+		}
 	}
 }`)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if len(p.dbs) != 2 {
-		t.Fatalf("dbs = %d", len(p.dbs))
+	decls := takeClusters()
+	if len(decls) != 1 || len(decls[0].dbs) != 2 {
+		t.Fatalf("clusters = %+v", decls)
 	}
-	app := p.dbs[0]
+	dbs := decls[0].dbs
+	app := dbs[0]
 	if app.MigrateDir != "/srv/www/migrations" {
 		t.Fatalf("migrate = %q", app.MigrateDir)
 	}
@@ -115,7 +130,7 @@ func TestParseGlobalDBOptions(t *testing.T) {
 	if app.Backup.Name != "app" {
 		t.Fatalf("backup name = %q, want the schema name", app.Backup.Name)
 	}
-	if !p.dbs[1].ReadOnly {
+	if !dbs[1].ReadOnly {
 		t.Fatal("media should be read-only")
 	}
 }
@@ -125,9 +140,9 @@ func TestParseGlobalRejections(t *testing.T) {
 		name string
 		body string
 	}{
-		{"unknown db option", `sqlite { db app /tmp/a.db { nope 1 } }`},
-		{"db batch_size out of range", `sqlite { db app /tmp/a.db { batch_size 0 } }`},
-		{"db cache_timeout bad", `sqlite { db app /tmp/a.db { timeout nonsense } }`},
+		{"unknown db option", `sqlite { cluster main { attach app /tmp/a.db { nope 1 } } }`},
+		{"db batch_size out of range", `sqlite { cluster main { attach app /tmp/a.db { batch_size 0 } } }`},
+		{"db cache_timeout bad", `sqlite { cluster main { attach app /tmp/a.db { timeout nonsense } } }`},
 		{"unknown engine option", `sqlite {
 	nope 1
 	db app /tmp/a.db
@@ -145,9 +160,9 @@ func TestParseGlobalRejections(t *testing.T) {
 	db app  /tmp/a.db
 	db app2 /tmp/a.db
 }`},
-		{"bad name", `sqlite { db 9bad /tmp/a.db }`},
-		{"reserved name", `sqlite { db main /tmp/a.db }`},
-		{"reserved temp", `sqlite { db temp /tmp/a.db }`},
+		{"bad name", `sqlite { cluster main { attach 9bad /tmp/a.db } }`},
+		{"reserved name", `sqlite { cluster main { attach main /tmp/a.db } }`},
+		{"reserved temp", `sqlite { cluster main { attach temp /tmp/a.db } }`},
 		{"bad batch size", `sqlite {
 	batch_size 0
 	db app /tmp/a.db
@@ -190,14 +205,20 @@ func TestParseGlobalRejections(t *testing.T) {
 
 func TestParseGlobalExpandsEnvInPaths(t *testing.T) {
 	t.Setenv("CADDYSQLITE_TEST_DB", "/tmp/from-env.db")
-	p, err := parseGlobal(t, `sqlite {
-	db app {env.CADDYSQLITE_TEST_DB}
+	_, err := parseGlobal(t, `sqlite {
+	database main {
+		attach app {env.CADDYSQLITE_TEST_DB}
+	}
 }`)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if p.dbs[0].Path != "{env.CADDYSQLITE_TEST_DB}" {
-		t.Fatalf("path = %q, want the placeholder kept until provision", p.dbs[0].Path)
+	decls := takeClusters()
+	if len(decls) != 1 || len(decls[0].dbs) != 1 {
+		t.Fatalf("clusters = %+v", decls)
+	}
+	if decls[0].dbs[0].Path != "{env.CADDYSQLITE_TEST_DB}" {
+		t.Fatalf("path = %q, want the placeholder kept until provision", decls[0].dbs[0].Path)
 	}
 }
 
@@ -220,39 +241,52 @@ func TestOptimizeDefaultsAndDisable(t *testing.T) {
 		want time.Duration
 	}{
 		{"bare takes the daily default", `sqlite {
-	db app /tmp/a.db {
-		optimize
+	database main {
+		attach app /tmp/a.db {
+			optimize
+		}
 	}
 }`, defaultOptimizeInterval},
 		{"explicit interval", `sqlite {
-	db app /tmp/a.db {
-		optimize 6h
+	database main {
+		attach app /tmp/a.db {
+			optimize 6h
+		}
 	}
 }`, 6 * time.Hour},
 		{"zero disables", `sqlite {
-	db app /tmp/a.db {
-		optimize 0
+	database main {
+		attach app /tmp/a.db {
+			optimize 0
+		}
 	}
 }`, 0},
 		{"absent stays off", `sqlite {
-	db app /tmp/a.db
+	database main {
+		attach app /tmp/a.db
+	}
 }`, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			p, err := parseGlobal(t, c.body)
-			if err != nil {
+			if _, err := parseGlobal(t, c.body); err != nil {
 				t.Fatalf("parse: %v", err)
 			}
-			if got := p.dbs[0].Optimize; got != c.want {
+			decls := takeClusters()
+			if len(decls) != 1 || len(decls[0].dbs) != 1 {
+				t.Fatalf("clusters = %+v", decls)
+			}
+			if got := decls[0].dbs[0].Optimize; got != c.want {
 				t.Fatalf("optimize = %s, want %s", got, c.want)
 			}
 		})
 	}
 
 	if _, err := parseGlobal(t, `sqlite {
-	db app /tmp/a.db {
-		optimize nonsense
+	database main {
+		attach app /tmp/a.db {
+			optimize nonsense
+		}
 	}
 }`); err == nil {
 		t.Fatal("a non-duration must be rejected")
@@ -309,11 +343,12 @@ func TestEngineCleanupRunsFinalOptimize(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	m := &Engine{
-		dbs:         []*DBConfig{{Name: "app", Path: path, Optimize: time.Hour}},
+	runtime := &clusterRuntime{
+		dbs:         []*AttachConfig{{Name: "app", Path: path, Optimize: time.Hour}},
 		handles:     []*sql.DB{handle},
 		handlesByDB: map[string]*sql.DB{"app": handle},
 	}
+	m := &Engine{order: []*clusterRuntime{runtime}, clusters: map[string]*clusterRuntime{}}
 	m.cleanup()
 
 	if err := handle.Ping(); err == nil {
@@ -327,7 +362,7 @@ func TestRunOptimizeStopsOnSignal(t *testing.T) {
 	done := make(chan struct{})
 
 	go func() {
-		runOptimize(stop, engine.Cluster().Anchor(), 5*time.Millisecond, nil)
+		runOptimize(stop, engine.testSite().Cluster().Anchor(), 5*time.Millisecond, nil)
 		close(done)
 	}()
 
@@ -344,7 +379,9 @@ func TestRunOptimizeStopsOnSignal(t *testing.T) {
 func FuzzParseGlobalOption(f *testing.F) {
 	seeds := []string{
 		`sqlite {
-	db app /tmp/app.db
+	database main {
+		attach app /tmp/app.db
+	}
 }`,
 		`sqlite {
 	batch_size    32
@@ -353,32 +390,31 @@ func FuzzParseGlobalOption(f *testing.F) {
 	cache_max     64
 	timeout       2s
 
-	db app /tmp/app.db {
-		migrate  /srv/migrations
-		optimize 24h
-		backup {
-			schedule 0 3 * * *
-			dir      /srv/backups
-			retain   7
+	database main {
+		attach app /tmp/app.db {
+			migrate  /srv/migrations
+			optimize 24h
+			backup {
+				schedule 0 3 * * *
+				dir      /srv/backups
+				retain   7
+			}
 		}
-	}
-	db media /tmp/media.db {
-		readonly
-	}
-	db main {
-		migrate /srv/scratch
+		attach media /tmp/media.db {
+			readonly
+		}
 	}
 }`,
 		`sqlite {`,
-		`sqlite { db }`,
-		`sqlite { db main }`,
-		`sqlite { db temp /x }`,
-		`sqlite { db app /x db app /y }`,
+		`sqlite { cluster main { attach } }`,
+		`sqlite { cluster main { attach main } }`,
+		`sqlite { cluster main { attach temp /x } }`,
+		`sqlite { cluster main { attach app /x attach app /y } }`,
 		`sqlite { batch_size }`,
-		`sqlite { batch_size 99999 db app /x }`,
+		`sqlite { batch_size 99999 cluster main { attach app /x } }`,
 		`sqlite { timeout }`,
-		`sqlite { db app /x { backup { } } }`,
-		`sqlite { db app /x { backup { method } } }`,
+		`sqlite { cluster main { attach app /x { backup { } } }`,
+		`sqlite { cluster main { attach app /x { backup { method } } }`,
 		``,
 		`{`,
 	}
@@ -401,9 +437,119 @@ func FuzzParseGlobalOption(f *testing.F) {
 			if db.Name == "" {
 				t.Fatal("a parsed database has no name")
 			}
-			if db.Name != "main" && db.Path == "" {
+			if db.Name != "temp" && db.Path == "" {
 				t.Fatalf("database %q has no path", db.Name)
 			}
 		}
 	})
+}
+
+func TestClustersAreIsolated(t *testing.T) {
+	dir := t.TempDir()
+	shopPath := filepath.Join(dir, "shop.db")
+	ordersPath := filepath.Join(dir, "orders.db")
+	for _, p := range []string{shopPath, ordersPath} {
+		db, err := database.OpenDB(context.Background(), database.OpenConfig{Path: p})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT)`); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db.Close()
+	}
+
+	defaults := EngineConfig{BatchSize: 8, BatchTimeout: time.Millisecond, CacheTTL: time.Minute, CacheMax: 64}
+	engine := &Engine{
+		engine:   defaults,
+		log:      zap.NewNop(),
+		clusters: map[string]*clusterRuntime{},
+		byName:   map[string]*clusterRuntime{},
+	}
+	shop, err := engine.openSite(context.Background(), "alpha", defaults, []*AttachConfig{{Name: "shop", Path: shopPath}}, nil)
+	if err != nil {
+		t.Fatalf("open alpha: %v", err)
+	}
+	orders, err := engine.openSite(context.Background(), "beta", defaults, []*AttachConfig{{Name: "orders", Path: ordersPath}}, nil)
+	if err != nil {
+		t.Fatalf("open beta: %v", err)
+	}
+	engine.clusters["alpha"], engine.clusters["beta"] = shop, orders
+	engine.byName["shop"], engine.byName["orders"] = shop, orders
+	t.Cleanup(func() { engine.cleanup() })
+
+	if got, err := engine.Cluster("alpha"); err != nil || got != shop {
+		t.Fatalf("Cluster(alpha) = %p, %v", got, err)
+	}
+	if got, err := engine.Cluster("beta"); err != nil || got != orders {
+		t.Fatalf("Cluster(beta) = %p, %v", got, err)
+	}
+	if _, err := engine.Cluster("gamma"); err == nil {
+		t.Fatal("an unknown cluster must be an error")
+	}
+	if shop.Cluster() == orders.Cluster() {
+		t.Fatal("each cluster must get its own pool")
+	}
+	if _, err := shop.Cluster().WriteStmt(context.Background(), "shop", `INSERT INTO shop.t (body) VALUES ('x')`, nil, false); err != nil {
+		t.Fatalf("write shop: %v", err)
+	}
+	// The beta pool does not attach alpha's file.
+	if _, err := orders.Cluster().QueryDirect(context.Background(), `SELECT id FROM shop.t`, nil); err == nil {
+		t.Fatal("a cluster must not see another cluster's schema")
+	}
+	if owner, ok := engine.Owner("shop"); !ok || owner != shop {
+		t.Fatal("shop must be owned by the alpha cluster")
+	}
+}
+
+func TestHandlerRejectsAnotherClustersSchema(t *testing.T) {
+	engine := newTestEngine(t, testProfile())
+	other := &clusterRuntime{name: "other"}
+	engine.clusters["other"] = other
+
+	m := &SQLite{Query: `SELECT body FROM app.notes`, engine: engine, site: other, log: zap.NewNop()}
+	err := m.checkSiteSchemas()
+	if err == nil || !strings.Contains(err.Error(), "another database") {
+		t.Fatalf("expected a cross-cluster error, got %v", err)
+	}
+
+	m = &SQLite{Query: `SELECT body FROM app.notes`, engine: engine, site: engine.testSite(), log: zap.NewNop()}
+	if err := m.checkSiteSchemas(); err != nil {
+		t.Fatalf("the declaring cluster must be allowed: %v", err)
+	}
+
+	// A name no cluster declares may be a table alias, so it is not an error
+	// here; a real reference to an undeclared schema fails when it runs.
+	m = &SQLite{Query: `SELECT i.body FROM app.notes i`, engine: engine, site: engine.testSite(), log: zap.NewNop()}
+	if err := m.checkSiteSchemas(); err != nil {
+		t.Fatalf("an alias must not be treated as a schema: %v", err)
+	}
+}
+
+func TestScratchIsPerPool(t *testing.T) {
+	dir := t.TempDir()
+	open := func(name string) *database.Cluster {
+		path := filepath.Join(dir, name+".db")
+		db, err := database.OpenDB(context.Background(), database.OpenConfig{Path: path})
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		db.Close()
+		c, err := database.OpenCluster(context.Background(),
+			[]database.Attach{{Schema: name, Path: path}}, []string{name}, database.Profile{}, nil)
+		if err != nil {
+			t.Fatalf("cluster %s: %v", name, err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	a, b := open("a"), open("b")
+
+	if _, err := a.Anchor().Exec(`CREATE TABLE scratch_marker (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create in a's scratch: %v", err)
+	}
+	// The temp schema is per pool, so b's pool never sees a's table.
+	if _, err := b.QueryDirect(context.Background(), `SELECT id FROM temp.scratch_marker`, nil); err == nil {
+		t.Fatal("a temp table in one pool must not be visible in another")
+	}
 }

@@ -162,6 +162,12 @@ func (c *attachConnector) Connect(ctx context.Context) (driver.Conn, error) {
 }
 
 func attachURI(a Attach) string {
+	// A URI that already carries a query (the shared in-memory scratch) is
+	// passed through untouched: escaping it would fold the query into the path
+	// and break `cache=shared`.
+	if strings.Contains(a.Path, "?") {
+		return a.Path
+	}
 	if a.ReadOnly {
 		return "file:" + url.PathEscape(a.Path) + "?mode=ro"
 	}

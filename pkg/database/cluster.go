@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,10 +19,29 @@ import (
 	"github.com/frinknet/caddy-sqlite/pkg/cache"
 )
 
-// ScratchSchema is the schema the read pool carries as its main database: a
-// shared in-memory database for cross-request scratch that must not touch disk.
-// It lives as long as at least one pooled connection stays open.
-const ScratchSchema = "main"
+// ScratchSchema is how the shared scratch space is addressed in SQL. SQLite
+// reserves `temp` for its own per-connection schema and refuses to attach
+// anything under that name, so the shared space is attached under
+// scratchAttachName and statements naming `temp` are rewritten to it.
+const ScratchSchema = "temp"
+
+// scratchAttachName is the schema the shared in-memory database is attached as.
+const scratchAttachName = "scratch"
+
+// ScratchAttachName reports the schema the shared scratch is attached under.
+func ScratchAttachName() string { return scratchAttachName }
+
+// scratchRefRe matches a `temp.`-qualified name, keeping the qualifier's
+// leading boundary so `x.temp.y` is not rewritten.
+var scratchRefRe = regexp.MustCompile(`(?i)\btemp\.`)
+
+// ScratchURI is the shared in-memory database a cluster attaches as its scratch
+// space. `cache=shared` is what makes every connection in the pool see the same
+// tables; the name is unique per cluster so two clusters never share one.
+
+func ScratchURI(cluster string) string {
+	return "file:" + url.PathEscape(cluster) + "scratch?mode=memory&cache=shared"
+}
 
 // Cluster is the engine: one pool whose connections carry every declared
 // database as an attached schema, one batcher per writable schema, and one
@@ -43,10 +64,11 @@ type Cluster struct {
 	writable map[string]bool
 	batchers map[string]*Batcher
 
-	cache  *cache.LRU
-	flight singleflight.Group
-	gens   map[string]*atomic.Uint64
-	anon   atomic.Uint64
+	cache   *cache.LRU
+	flight  singleflight.Group
+	scratch string
+	gens    map[string]*atomic.Uint64
+	anon    atomic.Uint64
 
 	closed atomic.Bool
 }
@@ -58,6 +80,8 @@ type Cluster struct {
 //
 // profile holds the defaults; a non-nil entry in perDB overrides it for that
 // schema. A schema absent from both uses profile.
+// OpenCluster opens a cluster's pool. SQLite creates the per-connection temp
+// schema itself, so nothing has to be prepared for it.
 func OpenCluster(ctx context.Context, attaches []Attach, writable []string, profile Profile, perDB map[string]Profile) (*Cluster, error) {
 	anchor, err := OpenDB(ctx, OpenConfig{Path: ":memory:", Attach: attaches})
 	if err != nil {
@@ -74,6 +98,13 @@ func OpenCluster(ctx context.Context, attaches []Attach, writable []string, prof
 		batchers: map[string]*Batcher{},
 		gens:     map[string]*atomic.Uint64{},
 	}
+	// A cluster that attaches the shared scratch has `temp` in its SQL
+	// rewritten to the attach name; one that does not leaves SQL alone.
+	for _, a := range attaches {
+		if a.Schema == scratchAttachName {
+			c.scratch = scratchAttachName
+		}
+	}
 	for _, s := range writable {
 		gen := new(atomic.Uint64)
 		c.gens[s] = gen
@@ -88,6 +119,9 @@ func OpenCluster(ctx context.Context, attaches []Attach, writable []string, prof
 	}
 	if profile.CacheTTL > 0 && profile.CacheMax > 0 {
 		c.cache = cache.New(profile.CacheMax)
+		for s := range c.gens {
+			c.cache.SetScopeLimit(s, c.scopeLimit(s))
+		}
 	}
 	return c, nil
 }
@@ -124,6 +158,28 @@ func (c *Cluster) profileFor(schemas []string, execSchema string) Profile {
 		p.CacheMax = e.CacheMax
 	}
 	return p
+}
+
+// scopeLimit is how many cache entries one schema may hold. It is the schema's
+// own cache_max, still bounded by the global one, so a database can claim a
+// smaller share without hiding the process-wide ceiling.
+func (c *Cluster) scopeLimit(schema string) int {
+	limit := c.profileOf(schema).CacheMax
+	if limit <= 0 || limit > c.profile.CacheMax {
+		limit = c.profile.CacheMax
+	}
+	return limit
+}
+
+// cacheScope picks the budget a cached read is charged to: the first schema its
+// SQL names, or the scratch schema for an unqualified statement. A join is
+// charged to one schema on purpose; its invalidation already covers every schema
+// it names, so charging it to each would let one row count against two budgets.
+func (c *Cluster) cacheScope(schemas []string) string {
+	if len(schemas) > 0 {
+		return schemas[0]
+	}
+	return ScratchSchema
 }
 
 func (c *Cluster) profileOf(schema string) Profile {
@@ -247,7 +303,7 @@ func (p Profile) deadline(ctx context.Context) (context.Context, context.CancelF
 func (c *Cluster) foldGens(schemas []string) uint64 {
 	h := fnv.New64a()
 	if len(schemas) == 0 {
-		fmt.Fprintf(h, "main:%d\x00", c.anon.Load())
+		fmt.Fprintf(h, "%s:%d\x00", ScratchSchema, c.anon.Load())
 		return h.Sum64()
 	}
 	for _, s := range schemas {
@@ -256,7 +312,18 @@ func (c *Cluster) foldGens(schemas []string) uint64 {
 	return h.Sum64()
 }
 
+// rewriteScratch points `temp.`-qualified names at the cluster's shared scratch
+// schema. SQLite reserves `temp` for its own per-connection database, so the
+// shared space is attached under a different name and SQL is translated here.
+func (c *Cluster) rewriteScratch(sqlText string) string {
+	if c.scratch == "" {
+		return sqlText
+	}
+	return scratchRefRe.ReplaceAllString(sqlText, "${1}"+c.scratch+".")
+}
+
 func (c *Cluster) QueryCached(ctx context.Context, sqlText string, args []any) ([]map[string]any, error) {
+	sqlText = c.rewriteScratch(sqlText)
 	schemas := c.schemasOf(sqlText)
 	profile := c.profileFor(schemas, "")
 	ctx, cancel := profile.deadline(ctx)
@@ -266,6 +333,7 @@ func (c *Cluster) QueryCached(ctx context.Context, sqlText string, args []any) (
 		return queryRows(ctx, c.anchor, sqlText, args)
 	}
 	key := cache.Key(c.foldGens(schemas), sqlText, args)
+	scope := c.cacheScope(schemas)
 	if v, ok := c.cache.Get(key); ok {
 		return v.([]map[string]any), nil
 	}
@@ -278,7 +346,7 @@ func (c *Cluster) QueryCached(ctx context.Context, sqlText string, args []any) (
 			return nil, err
 		}
 		if len(rows) <= 100 && profile.CacheTTL > 0 {
-			c.cache.Put(key, rows, profile.CacheTTL)
+			c.cache.PutScoped(key, scope, rows, profile.CacheTTL)
 		}
 		return rows, nil
 	})
@@ -294,6 +362,7 @@ func (c *Cluster) QueryCached(ctx context.Context, sqlText string, args []any) (
 }
 
 func (c *Cluster) QueryDirect(ctx context.Context, sqlText string, args []any) ([]map[string]any, error) {
+	sqlText = c.rewriteScratch(sqlText)
 	ctx, cancel := c.profileFor(c.schemasOf(sqlText), "").deadline(ctx)
 	defer cancel()
 	return queryRows(ctx, c.anchor, sqlText, args)
@@ -303,6 +372,7 @@ func (c *Cluster) QueryDirect(ctx context.Context, sqlText string, args []any) (
 // configured timeout. The caller must close the rows and call cancel when done
 // reading, so the deadline outlives the stream.
 func (c *Cluster) QueryStream(ctx context.Context, sqlText string, args []any) (*sql.Rows, context.CancelFunc, error) {
+	sqlText = c.rewriteScratch(sqlText)
 	ctx, cancel := c.profileFor(c.schemasOf(sqlText), "").deadline(ctx)
 	rows, err := c.anchor.QueryContext(ctx, sqlText, args...)
 	if err != nil {
@@ -316,6 +386,7 @@ func (c *Cluster) QueryStream(ctx context.Context, sqlText string, args []any) (
 // writes (empty schema, or ScratchSchema) run unbatched: there is no file to
 // group commits on.
 func (c *Cluster) WriteStmt(ctx context.Context, schema, sqlText string, args []any, returnsRows bool) (*BatchResult, error) {
+	sqlText = c.rewriteScratch(sqlText)
 	ctx, cancel := c.profileFor([]string{schema}, schema).deadline(ctx)
 	defer cancel()
 

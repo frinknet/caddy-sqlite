@@ -3,8 +3,8 @@ package database
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
-
 	"testing/fstest"
 )
 
@@ -148,5 +148,16 @@ func BenchmarkApplyMigration(b *testing.B) {
 		if err := Apply(ctx, db.SQL(), fsys, "."); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestQualifyScratchPointsAtSchema(t *testing.T) {
+	got := qualifyScratch("CREATE TABLE IF NOT EXISTS hits (id INTEGER);", "scratch")
+	if !strings.Contains(got, "scratch.hits") {
+		t.Fatalf("unqualified CREATE was not qualified: %s", got)
+	}
+	kept := qualifyScratch("CREATE TABLE app.notes (id INTEGER);", "scratch")
+	if strings.Contains(kept, "scratch.app.notes") {
+		t.Fatalf("an already qualified name must be left alone: %s", kept)
 	}
 }

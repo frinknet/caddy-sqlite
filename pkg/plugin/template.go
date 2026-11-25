@@ -11,6 +11,8 @@ import (
 	"github.com/frinknet/caddy-sqlite/pkg/database"
 )
 
+// SQLiteTemplateFuncs runs SQL from templates. A template function receives no
+// route context, so the cluster is an explicit argument rather than inferred.
 type SQLiteTemplateFuncs struct {
 	engine *Engine
 }
@@ -22,7 +24,7 @@ func (SQLiteTemplateFuncs) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-func (SQLiteTemplateFuncs) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+func (m *SQLiteTemplateFuncs) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next()
 	if d.NextArg() {
 		return d.ArgErr()
@@ -52,14 +54,23 @@ func (m *SQLiteTemplateFuncs) CustomTemplateFunctions() template.FuncMap {
 	}
 }
 
-// query executes SQL and returns the resulting rows. There is no database
-// argument: the schema named in the statement selects the data, because every
-// declared database is attached to the same pool. Reads share the cache with
-// handlers; writes route to the schema's batcher and bump the generation
-// counter. Non-RETURNING writes return an empty slice so templates always have
-// something iterable.
-func (m *SQLiteTemplateFuncs) query(sqlText string, args ...any) (any, error) {
-	cluster := m.engine.Cluster()
+// query runs one statement in a named cluster and returns the resulting rows.
+// The first argument is the cluster name, the second the SQL, and anything
+// after that is a bind value, positionally:
+//
+//	{{ range sqlite "main" "SELECT label FROM app.notes WHERE id > ?" 10 }}
+//
+// The cluster has to be named because one config can hold several, and a
+// template function receives no route context to infer one from. Reads share
+// the cache with handlers; writes route to the schema's batcher and bump the
+// generation counter. Non-RETURNING writes return an empty slice so templates
+// always have something iterable.
+func (m *SQLiteTemplateFuncs) query(name string, sqlText string, args ...any) (any, error) {
+	site, err := m.engine.Cluster(name)
+	if err != nil {
+		return nil, err
+	}
+	cluster := site.Cluster()
 	plan, err := database.Classify(sqlText)
 	if err != nil {
 		return nil, err
@@ -71,9 +82,9 @@ func (m *SQLiteTemplateFuncs) query(sqlText string, args ...any) (any, error) {
 			return nil, err
 		}
 		if schema == "" {
-			return nil, fmt.Errorf("sqlite: writes must name a schema (use `main.` for the in-memory scratch)")
+			return nil, fmt.Errorf("sqlite: writes must name a schema (use `temp.` for the in-memory scratch)")
 		}
-		canonical, ok := m.engine.CanonicalSchema(schema)
+		canonical, ok := site.CanonicalSchema(schema)
 		if !ok {
 			return nil, fmt.Errorf("sqlite: unknown database %q", schema)
 		}

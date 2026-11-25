@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -21,6 +22,17 @@ import (
 
 const bgShutdownGrace = 10 * time.Second
 
+// touchesScratch reports whether a statement names the temp schema, whose
+// tables only exist on the connection that created them.
+func (m *SQLite) touchesScratch() bool {
+	for _, name := range database.Schemas(m.Query) {
+		if strings.EqualFold(name, database.ScratchSchema) {
+			return true
+		}
+	}
+	return false
+}
+
 // SQLite runs one statement per request against the cluster. With output set it
 // answers; with `continue` it dispatches in the background and passes the
 // request to the next handler.
@@ -30,6 +42,7 @@ type SQLite struct {
 	Status   int    `json:"status,omitempty"`
 	Cache    *bool  `json:"cache,omitempty"`
 	Continue bool   `json:"continue,omitempty"`
+	Cluster  string `json:"cluster,omitempty"`
 	Binds    []Bind `json:"binds,omitempty"`
 
 	parsedSQL  string
@@ -39,7 +52,13 @@ type SQLite struct {
 	schema     string
 	useCache   bool
 	engine     *Engine
+	site       *clusterRuntime
 	log        *zap.Logger
+
+	// decl is set when this block declares a cluster instead of running a
+	// statement. Such a handler answers nothing and only exists so the
+	// Caddyfile adapter accepts the block in a site.
+	decl bool
 
 	mu      sync.Mutex
 	closed  bool
@@ -59,6 +78,11 @@ func ParseHandler(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
 	m := new(SQLite)
 	if err := m.UnmarshalCaddyfile(h.Dispenser); err != nil {
 		return nil, err
+	}
+	// A cluster declaration is configuration, not a route: returning nil keeps
+	// it out of the route set entirely.
+	if m.decl {
+		return nil, nil
 	}
 	return m, nil
 }
@@ -112,12 +136,35 @@ func (m *SQLite) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			}
 		case "continue":
 			m.Continue = true
+		case "database":
+			// `database <name> { attach ... }` declares a database; the name
+			// alone selects one for this route. NextSegment takes the whole segment,
+			// braces included, so the body is parsed from a clean dispenser and
+			// the name is read there rather than consumed here.
+			decl, err := parseClusterBody(d)
+			switch {
+			case err == nil:
+				m.decl = true
+				recordCluster(decl)
+			case errors.Is(err, errNoClusterBlock):
+				// No block: the name selects the cluster this route runs in.
+				var noBlock noBlockError
+				if !errors.As(err, &noBlock) || noBlock.name == "" {
+					return d.Err("cluster needs a name")
+				}
+				m.Cluster = noBlock.name
+			default:
+				return err
+			}
 		default:
 			return d.Errf("sqlite: unknown option %q", d.Val())
 		}
 	}
-	if m.Query == "" {
+	if m.Query == "" && !m.decl {
 		return d.Err("sqlite: query is required")
+	}
+	if m.decl && m.Query != "" {
+		return d.Err("sqlite: a cluster declaration cannot also run a query")
 	}
 	if m.Continue && m.outputSet {
 		return d.Err("sqlite: continue cannot be combined with output")
@@ -133,6 +180,11 @@ func (m *SQLite) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 func (m *SQLite) Provision(ctx caddy.Context) error {
 	m.log = ctx.Logger(m)
+	// A cluster declaration answers nothing; it exists only so the adapter
+	// accepts the block in a site.
+	if m.decl {
+		return nil
+	}
 	if err := m.parseBinds(); err != nil {
 		return err
 	}
@@ -156,6 +208,16 @@ func (m *SQLite) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("sqlite: unexpected app type %T", appIface)
 	}
 	m.engine = engine
+	site, err := engine.Cluster(m.Cluster)
+	if err != nil {
+		return err
+	}
+	m.site = site
+	// A handler may only name schemas its own site carries: with per-site pools
+	// another site's file is not attached, so naming it would fail at runtime.
+	if err := m.checkSiteSchemas(); err != nil {
+		return err
+	}
 
 	if m.plan.IsWrite {
 		schema, err := m.writeSchema()
@@ -164,24 +226,29 @@ func (m *SQLite) Provision(ctx caddy.Context) error {
 		}
 		// SQLite resolves schema names case-insensitively, so `INSERT INTO
 		// "APP".t` is valid SQL and must route to the declared `app`.
-		canonical, ok := engine.CanonicalSchema(schema)
+		canonical, ok := site.CanonicalSchema(schema)
 		if !ok {
-			return fmt.Errorf("sqlite: unknown database %q: declare it with `db %s <file>`", schema, schema)
+			return fmt.Errorf("sqlite: unknown database %q: declare it with `database %s { attach %s <file> }` in this site or the global block", schema, schema, schema)
 		}
 		m.schema = canonical
-		if canonical != database.ScratchSchema && !engine.Cluster().Writable(canonical) {
-			if cfg, cfgOK := engine.DBConfig(canonical); cfgOK && cfg.ReadOnly {
+		if canonical != database.ScratchSchema && !site.Cluster().Writable(canonical) {
+			if cfg, cfgOK := site.AttachConfig(canonical); cfgOK && cfg.ReadOnly {
 				return fmt.Errorf("sqlite: cannot write to read-only database %q", canonical)
 			}
 			return fmt.Errorf("sqlite: database %q is not writable", canonical)
 		}
 	}
 
-	stmt, err := engine.Cluster().Anchor().PrepareContext(ctx, m.parsedSQL)
-	if err != nil {
-		return fmt.Errorf("sqlite: prepare: %w", err)
+	// The cluster prepares on one pooled connection, but the temp schema is
+	// per connection, so its tables may not exist on the one borrowed here.
+	// Preparing a temp statement is therefore left to the request that runs it.
+	if !m.touchesScratch() {
+		stmt, err := site.Cluster().Anchor().PrepareContext(ctx, m.parsedSQL)
+		if err != nil {
+			return fmt.Errorf("sqlite: prepare: %w", err)
+		}
+		stmt.Close()
 	}
-	stmt.Close()
 
 	if m.Continue {
 		m.rootCtx, m.cancel = context.WithCancel(context.Background())
@@ -190,7 +257,7 @@ func (m *SQLite) Provision(ctx caddy.Context) error {
 }
 
 // writeSchema resolves which schema a write touches. Writes must name exactly
-// one schema: the scratch schema is spelled out as `main.`, so a forgotten
+// one schema: the scratch schema is spelled out as `temp.`, so a forgotten
 // qualifier is a config error instead of a silent scratch write.
 func (m *SQLite) writeSchema() (string, error) {
 	schema, err := database.WriteTarget(m.Query)
@@ -198,9 +265,31 @@ func (m *SQLite) writeSchema() (string, error) {
 		return "", fmt.Errorf("sqlite: %w", err)
 	}
 	if schema == "" {
-		return "", fmt.Errorf("sqlite: writes must name a schema (use `main.` for the in-memory scratch): %.60q", m.Query)
+		return "", fmt.Errorf("sqlite: writes must name a schema (use `temp.` for the in-memory scratch): %.60q", m.Query)
 	}
 	return schema, nil
+}
+
+// checkSiteSchemas rejects SQL that names a schema this site does not declare,
+// with the site that does declare it in the message. Without this the failure
+// would arrive per request as SQLite's "no such table".
+// The scan behind Schemas cannot tell a schema from a table alias (`i.id`), so
+// only a name that some cluster actually declares is treated as a schema
+// reference. An alias is simply not declared anywhere and is ignored.
+func (m *SQLite) checkSiteSchemas() error {
+	for _, name := range database.Schemas(m.Query) {
+		if _, ok := m.site.CanonicalSchema(name); ok {
+			continue
+		}
+		owner, ok := m.engine.Owner(name)
+		if !ok {
+			continue
+		}
+		if owner != m.site {
+			return fmt.Errorf("sqlite: %q belongs to another database (%q); name it with `database %s` or query only this database's schemas", name, owner.name, owner.name)
+		}
+	}
+	return nil
 }
 
 func (m *SQLite) parseBinds() error {
@@ -338,6 +427,10 @@ func (m *SQLite) Cleanup() error {
 }
 
 func (m *SQLite) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	// A declaration is not a request handler: let the next one answer.
+	if m.decl {
+		return next.ServeHTTP(w, r)
+	}
 	repl, _ := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 	if repl == nil {
 		return fmt.Errorf("sqlite: no replacer in context")
@@ -369,14 +462,14 @@ func (m *SQLite) dispatch(w http.ResponseWriter, r *http.Request, next caddyhttp
 	if m.plan.IsWrite {
 		go func() {
 			defer m.wg.Done()
-			if _, err := m.engine.Cluster().WriteStmt(rootCtx, m.schema, m.parsedSQL, args, m.plan.ReturnsRows); err != nil && m.log != nil {
+			if _, err := m.site.Cluster().WriteStmt(rootCtx, m.schema, m.parsedSQL, args, m.plan.ReturnsRows); err != nil && m.log != nil {
 				m.log.Warn("sqlite: background write failed", zap.Error(err), zap.String("sql", m.parsedSQL))
 			}
 		}()
 	} else {
 		go func() {
 			defer m.wg.Done()
-			if _, err := m.engine.Cluster().QueryDirect(rootCtx, m.parsedSQL, args); err != nil && m.log != nil {
+			if _, err := m.site.Cluster().QueryDirect(rootCtx, m.parsedSQL, args); err != nil && m.log != nil {
 				m.log.Warn("sqlite: background read failed", zap.Error(err), zap.String("sql", m.parsedSQL))
 			}
 		}()
@@ -385,7 +478,7 @@ func (m *SQLite) dispatch(w http.ResponseWriter, r *http.Request, next caddyhttp
 }
 
 func (m *SQLite) respond(w http.ResponseWriter, r *http.Request, args []any) error {
-	cluster := m.engine.Cluster()
+	cluster := m.site.Cluster()
 
 	// output none still runs the statement: it just does not serialize a body.
 	if m.plan.IsWrite {

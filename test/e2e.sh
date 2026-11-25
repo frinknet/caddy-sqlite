@@ -19,7 +19,7 @@ cleanup() {
 trap cleanup EXIT
 
 # ── Migrations for each declared database ──────────────
-mkdir -p "$TMP/migrations" "$TMP/extra-migrations" "$TMP/ro-migrations" "$TMP/bk-migrations" "$TMP/scratch-migrations" "$TMP/site-migrations"
+mkdir -p "$TMP/migrations" "$TMP/extra-migrations" "$TMP/ro-migrations" "$TMP/bk-migrations" "$TMP/site-migrations" "$TMP/scratch-migrations"
 
 cat > "$TMP/migrations/0001_init.sql" << 'SQL'
 CREATE TABLE IF NOT EXISTS items (
@@ -44,16 +44,16 @@ CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY, label TEXT);
 INSERT INTO snapshots (label) VALUES ('seed');
 SQL
 
-cat > "$TMP/scratch-migrations/0001_init.sql" << 'SQL'
-CREATE TABLE IF NOT EXISTS hits (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT);
-SQL
-
 cat > "$TMP/bk-migrations/0001_init.sql" << 'SQL'
 CREATE TABLE IF NOT EXISTS bk_items (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT);
 SQL
 
-# Declared by a site-level `sqlite_db` block: a long TTL so it outlives a
-# shorter-TTL neighbour's writes within one test run.
+cat > "$TMP/scratch-migrations/0001_init.sql" << 'SQL'
+CREATE TABLE IF NOT EXISTS hits (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT);
+SQL
+
+# A site-level database with a long TTL, so it outlives a shorter-TTL
+# neighbour's writes within one test run.
 cat > "$TMP/site-migrations/0001_init.sql" << 'SQL'
 CREATE TABLE IF NOT EXISTS site_items (id INTEGER PRIMARY KEY, label TEXT);
 INSERT INTO site_items (id, label) VALUES (1, 'site-first');
@@ -62,12 +62,15 @@ SQL
 # ── Template file for the {{ sqlite }} function ────────
 mkdir -p "$TMP/tpl"
 cat > "$TMP/tpl/index.html" << 'TPL'
-{{ range sqlite "SELECT id, label FROM e2e.items WHERE label = 'first'" }}{{ .label }}{{ end }}
+{{ range sqlite "default" "SELECT id, label FROM e2e.items WHERE label = 'first'" }}{{ .label }}{{ end }}
 TPL
 
 # ── Reusable REST snippet under test ───────────────────
 mkdir -p "$TMP/snippets"
 cp www/rest.caddyfile "$TMP/snippets/rest.caddyfile"
+# The snippet's handlers name `database main`; this site's schemas live in the
+# global block, which is the `default` database.
+sed -i 's/database main/database default/' "$TMP/snippets/rest.caddyfile"
 
 # Pre-create the backup dir so it stays host-owned: the container writes
 # root-owned files into it, and only a writable directory lets the user
@@ -80,6 +83,11 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 	admin off
 	debug
 
+	# The app exists as soon as any site declares a database, but a global
+	# assertion keeps the app provisioned even for the plain-HTTP sites below.
+	sqlite {
+	}
+
 	sqlite {
 		batch_size    8
 		batch_timeout 2ms
@@ -87,30 +95,32 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 		cache_max     100
 		timeout       30s
 
-		db e2e /data/test.db {
-			migrate  /data/migrations
-			optimize 1h
-		}
+		database default {
+			attach e2e /data/test.db {
+				migrate  /data/migrations
+				optimize 1h
+			}
 
-		db extra /data/extra.db {
-			migrate /data/extra-migrations
-		}
+			attach extra /data/extra.db {
+				migrate /data/extra-migrations
+			}
 
-		db ro /data/ro.db {
-			migrate  /data/ro-migrations
-			readonly
-		}
+			attach ro /data/ro.db {
+				migrate  /data/ro-migrations
+				readonly
+			}
 
-		db main {
-			migrate /data/scratch-migrations
-		}
+			attach bk /data/bk.db {
+				migrate /data/bk-migrations
+				backup {
+					schedule @every 1s
+					dir      /data/backups
+					retain   2
+				}
+			}
 
-		db bk /data/bk.db {
-			migrate /data/bk-migrations
-			backup {
-				schedule @every 1s
-				dir      /data/backups
-				retain   2
+			temp {
+				migrate /data/scratch-migrations
 			}
 		}
 	}
@@ -120,28 +130,6 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 import /data/snippets/rest.caddyfile
 
 :80 {
-	# A database declared at site level. It carries its own cache policy, so a
-	# write to another schema must not evict its cached reads while its TTL is
-	# still valid.
-	sqlite_db site /data/site.db {
-		migrate   /data/site-migrations
-		cache_ttl 60s
-	}
-
-	route /site-items {
-		sqlite {
-			query  "SELECT id, label FROM site.site_items ORDER BY id"
-			output json
-		}
-	}
-
-	route /site-count {
-		sqlite {
-			query  "SELECT COUNT(*) AS cnt FROM site.site_items"
-			output json
-		}
-	}
-
 	# The REST snippet needs the method matchers declared once per site.
 	@get    method GET
 	@post   method POST
@@ -155,6 +143,7 @@ import /data/snippets/rest.caddyfile
 	# answers with a bare status.
 	route /setup {
 		sqlite {
+			database default
 			query  "CREATE TABLE IF NOT EXISTS e2e.items (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT, tag_id INTEGER)"
 			output none
 			status 204
@@ -164,6 +153,7 @@ import /data/snippets/rest.caddyfile
 	# Positional binds
 	route /insert {
 		sqlite {
+			database default
 			query  "INSERT INTO e2e.items (label) VALUES (json_extract(?, '$.label'))"
 			bind   1 {http.request.body}
 			output json
@@ -175,6 +165,7 @@ import /data/snippets/rest.caddyfile
 	# declared spelling.
 	route /case-insert {
 		sqlite {
+			database default
 			query  "INSERT INTO E2E.items (label) VALUES (json_extract(?, '$.label'))"
 			bind   1 {http.request.body}
 			output json
@@ -183,6 +174,7 @@ import /data/snippets/rest.caddyfile
 
 	route /named-insert {
 		sqlite {
+			database default
 			query  "INSERT INTO e2e.items (label, tag_id) VALUES (json_extract(:body, '$.label'), :tag) RETURNING id, label"
 			bind   body {http.request.body}
 			bind   tag  {http.request.uri.query.tag}
@@ -194,6 +186,7 @@ import /data/snippets/rest.caddyfile
 	# Cached read
 	route /items {
 		sqlite {
+			database default
 			query  "SELECT id, label FROM e2e.items ORDER BY id"
 			output json
 		}
@@ -202,6 +195,7 @@ import /data/snippets/rest.caddyfile
 	# Cross-schema join: items live in e2e, tags in extra
 	route /joined {
 		sqlite {
+			database default
 			query  "SELECT i.id, i.label, t.name AS tag
 			        FROM e2e.items i LEFT JOIN extra.tags t ON t.id = i.tag_id
 			        ORDER BY i.id"
@@ -211,6 +205,7 @@ import /data/snippets/rest.caddyfile
 
 	route /count {
 		sqlite {
+			database default
 			query  "SELECT COUNT(*) AS cnt FROM e2e.items"
 			output json
 		}
@@ -219,15 +214,18 @@ import /data/snippets/rest.caddyfile
 	# Read-only schema, migrated on open then frozen
 	route /ro {
 		sqlite {
+			database default
 			query  "SELECT id, label FROM ro.snapshots ORDER BY id"
 			output json
 		}
 	}
 
-	# In-memory scratch
+	# The database's shared scratch: `temp` is attached for this database because
+	# the global block declares `temp { migrate ... }`, so the table exists.
 	route /scratch-hit {
 		sqlite {
-			query  "INSERT INTO main.hits (path) VALUES (?) RETURNING id"
+			database default
+			query  "INSERT INTO temp.hits (path) VALUES (?) RETURNING id"
 			bind   1 {http.request.uri.path}
 			output json
 		}
@@ -235,14 +233,18 @@ import /data/snippets/rest.caddyfile
 
 	route /scratch-count {
 		sqlite {
-			query  "SELECT COUNT(*) AS hits FROM main.hits"
+			database default
+			query  "SELECT COUNT(*) AS hits FROM temp.hits"
 			output json
 		}
 	}
 
+
+
 	# Fire-and-forget: no response here, the next handler answers
 	route /queued {
 		sqlite {
+			database default
 			query    "INSERT INTO e2e.items (label) VALUES (json_extract(:body, '$.label'))"
 			bind     body {http.request.body}
 			continue
@@ -253,6 +255,7 @@ import /data/snippets/rest.caddyfile
 	# Status codes
 	route /insert-returning {
 		sqlite {
+			database default
 			query  "INSERT INTO e2e.items (label) VALUES (json_extract(:body, '$.label')) RETURNING id, label"
 			bind   body {http.request.body}
 			output json
@@ -262,6 +265,7 @@ import /data/snippets/rest.caddyfile
 
 	route /health {
 		sqlite {
+			database default
 			query  "SELECT 'alive' AS health"
 			output json
 		}
@@ -270,6 +274,7 @@ import /data/snippets/rest.caddyfile
 	# UDFs
 	route /http-get {
 		sqlite {
+			database default
 			query  "SELECT http_get(json_extract(?, '$.url')) AS result"
 			bind   1 {http.request.body}
 			output json
@@ -278,6 +283,7 @@ import /data/snippets/rest.caddyfile
 
 	route /http-post {
 		sqlite {
+			database default
 			query  "SELECT http_post(json_extract(?, '$.url'), json_extract(?, '$.data')) AS result"
 			bind   1 {http.request.body}
 			bind   2 {http.request.body}
@@ -288,6 +294,7 @@ import /data/snippets/rest.caddyfile
 	# Output formats
 	route /dynamic {
 		sqlite {
+			database default
 			query  "SELECT 'text/plain' AS content_type, 'from-dynamic' AS content, 201 AS http_code"
 			output dynamic
 		}
@@ -295,6 +302,7 @@ import /data/snippets/rest.caddyfile
 
 	route /items-xml {
 		sqlite {
+			database default
 			query  "SELECT id, label FROM e2e.items ORDER BY id"
 			output xml
 		}
@@ -302,6 +310,7 @@ import /data/snippets/rest.caddyfile
 
 	route /items-plain {
 		sqlite {
+			database default
 			query  "SELECT id, label FROM e2e.items ORDER BY id"
 			output plain
 		}
@@ -309,6 +318,7 @@ import /data/snippets/rest.caddyfile
 
 	route /items-csv {
 		sqlite {
+			database default
 			query  "SELECT id, label FROM e2e.items ORDER BY id"
 			output csv
 		}
@@ -316,6 +326,7 @@ import /data/snippets/rest.caddyfile
 
 	route /backed-up {
 		sqlite {
+			database default
 			query  "INSERT INTO bk.bk_items (label) VALUES (json_extract(?, '$.label'))"
 			bind   1 {http.request.body}
 			output json
@@ -334,6 +345,51 @@ import /data/snippets/rest.caddyfile
 		}
 	}
 }
+
+# Two extra sites, each declaring its own database: its own pool, cache and
+# in-memory scratch. Neither attaches the global block's schemas (e2e, extra,
+# ro, bk), so neither can query them.
+http://site-a.localhost:8081 {
+	sqlite {
+		database alpha {
+			cache_ttl 60s
+			cache_max 50
+
+			attach site /data/site.db {
+				migrate /data/site-migrations
+			}
+		}
+	}
+
+	handle /items {
+		sqlite {
+			database alpha
+			query  "SELECT id, label FROM site.site_items ORDER BY id"
+			output json
+		}
+	}
+}
+
+http://site-b.localhost:8082 {
+	sqlite {
+		database beta {
+			cache_ttl 60s
+
+			attach own /data/site-own.db {
+				migrate /data/site-migrations
+			}
+		}
+	}
+
+	handle /items {
+		sqlite {
+			database beta
+			query  "SELECT id, label FROM own.site_items ORDER BY id"
+			output json
+		}
+	}
+}
+
 CADDY
 
 # ── Test 0: the image runs the versions go.mod pins ────
@@ -360,6 +416,8 @@ docker run -d \
 	-v "$TMP/Caddyfile:/etc/caddy/Caddyfile:ro" \
 	-v "$TMP:/data" \
 	-p "$PORT:80" \
+	-p "8081:8081" \
+	-p "8082:8082" \
 	"$IMAGE" \
 	run --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1
 
@@ -445,7 +503,7 @@ echo "=== Test 7: scratch ==="
 RESP=$(curl -sf http://127.0.0.1:$PORT/scratch-hit)
 check "scratch write returns an id" '"id":' "$RESP"
 RESP=$(curl -sf http://127.0.0.1:$PORT/scratch-count)
-check "scratch read sees it" '"hits":1' "$RESP"
+check "scratch is shared across requests" '"hits":1' "$RESP"
 
 # ── Test 8: continue passes the request on ─────────────
 echo ""
@@ -483,64 +541,227 @@ RESP=$(curl -sf http://127.0.0.1:$PORT/items-csv)
 check "csv header" 'id,label' "$RESP"
 check "csv data" '1,first' "$RESP"
 
-# ── Test 11: site-level sqlite_db and per-schema cache ─
+# ── Test 11: per-site databases ────────────────────────
 echo ""
-echo "=== Test 11: site-level sqlite_db ==="
-RESP=$(curl -sf http://127.0.0.1:$PORT/site-items)
-check "site-declared schema is migrated and served" '"site-first"' "$RESP"
+echo "=== Test 11: sqlite database blocks ==="
+RESP=$(curl -sf -H 'Host: site-a.localhost' http://127.0.0.1:8081/items)
+check "database alpha serves its own schema" '"site-first"' "$RESP"
 
-# Warm two cached reads with a long TTL: one on e2e, one on site.
-RESP=$(curl -sf http://127.0.0.1:$PORT/count)
-E2E_COUNT=$(echo "$RESP" | grep -o '"cnt":[0-9]*' | cut -d: -f2)
-check "e2e count is warm" '^[0-9]' "$E2E_COUNT"
-RESP=$(curl -sf http://127.0.0.1:$PORT/site-count)
-check "site count is warm" '"cnt":1' "$RESP"
+RESP=$(curl -sf -H 'Host: site-b.localhost' http://127.0.0.1:8082/items)
+check "database beta serves its own schema" '"site-first"' "$RESP"
 
-# Repeat the reads: with per-schema generations and a 5s TTL, the counters
-# have not moved, so both still answer from cache with the same values.
-RESP=$(curl -sf http://127.0.0.1:$PORT/count)
-check "e2e cached count is stable across reads" "\"cnt\":$E2E_COUNT" "$RESP"
-RESP=$(curl -sf http://127.0.0.1:$PORT/site-count)
-check "site cached count is stable across reads" '"cnt":1' "$RESP"
+# A route naming another database's schema is refused when the config is
+# adapted, so the leak cannot become a request-time surprise.
+cat > "$TMP/Caddyfile.cross" << 'CADDY'
+{
+	admin off
+	sqlite {
+	}
+}
 
-# A duplicate schema name across the global block and a site must fail.
+http://site-a.localhost:8081 {
+	sqlite {
+		database alpha {
+			attach site /data/site.db
+		}
+	}
+	handle {
+		sqlite {
+			database alpha
+			query  "SELECT id, label FROM e2e.items"
+			output json
+		}
+	}
+}
+
+http://site-b.localhost:8082 {
+	sqlite {
+		database beta {
+			attach e2e /data/test.db
+		}
+	}
+	respond "b"
+}
+CADDY
+RESP=$(docker run --rm -v "$TMP:/data" -v "$TMP/Caddyfile.cross:/etc/caddy/Caddyfile:ro" "$IMAGE" \
+	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
+check "a route cannot query another database's schema" 'belongs to another database' "$RESP"
+
+# One schema name across two databases is a startup error.
 cat > "$TMP/Caddyfile.dup" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db site /data/site.db
 	}
 }
 
-:80 {
-	sqlite_db site /data/site.db
-	respond "ok"
+http://site-a.localhost:8081 {
+	sqlite {
+		database alpha {
+			attach site /data/site.db
+		}
+	}
+	respond "a"
+}
+
+http://site-b.localhost:8082 {
+	sqlite {
+		database beta {
+			attach site /data/site-own.db
+			attach other /data/other.db
+		}
+	}
+	respond "b"
 }
 CADDY
-RESP=$(docker run --rm -v "$TMP/Caddyfile.dup:/etc/caddy/Caddyfile:ro" "$IMAGE" \
+RESP=$(docker run --rm -v "$TMP:/data" -v "$TMP/Caddyfile.dup:/etc/caddy/Caddyfile:ro" "$IMAGE" \
 	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
-check "duplicate schema name across global and site is rejected" 'declared twice' "$RESP"
+check "a schema may belong to only one database" 'must belong to one database' "$RESP"
 
-# A site block with a bad knob must fail parsing, not start silently.
-cat > "$TMP/Caddyfile.badknob" << 'CADDY'
+# Two sites may share a database name: the schemas join one pool.
+cat > "$TMP/Caddyfile.shared" << 'CADDY'
 {
 	admin off
 	sqlite {
-		cache_ttl 5s
 	}
 }
 
-:80 {
-	sqlite_db site /data/site.db {
-		migrate /data/site-migrations
-		batch_size 0
+http://site-a.localhost:8081 {
+	sqlite {
+		database shared {
+			attach site /data/site.db
+		}
+	}
+	respond "a"
+}
+
+http://site-b.localhost:8082 {
+	sqlite {
+		database shared {
+			attach other /data/other.db
+		}
+	}
+	respond "b"
+}
+CADDY
+RESP=$(docker run --rm -v "$TMP:/data" -v "$TMP/Caddyfile.shared:/etc/caddy/Caddyfile:ro" "$IMAGE" \
+	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
+check "two sites may share one database" 'Valid configuration' "$RESP"
+
+# Two sites declaring one schema name inside the shared database is an error.
+cat > "$TMP/Caddyfile.dupdb" << 'CADDY'
+{
+	admin off
+	sqlite {
+	}
+}
+
+http://site-a.localhost:8081 {
+	sqlite {
+		database shared {
+			attach site /data/site.db
+		}
+	}
+	respond "a"
+}
+
+http://site-b.localhost:8082 {
+	sqlite {
+		database shared {
+			attach site /data/site-own.db
+		}
+	}
+	respond "b"
+}
+CADDY
+RESP=$(docker run --rm -v "$TMP:/data" -v "$TMP/Caddyfile.dupdb:/etc/caddy/Caddyfile:ro" "$IMAGE" \
+	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
+check "one database cannot declare a schema twice" 'declared twice' "$RESP"
+
+# With several databases in the config, a route that names none is an error:
+# the handler cannot guess which one it means.
+cat > "$TMP/Caddyfile.noname" << 'CADDY'
+{
+	admin off
+	sqlite {
+	}
+}
+
+http://site-a.localhost:8081 {
+	sqlite {
+		database alpha {
+			attach site /data/site.db
+		}
+	}
+	handle {
+		sqlite {
+			query  "SELECT id FROM site.site_items"
+			output json
+		}
+	}
+}
+
+http://site-b.localhost:8082 {
+	sqlite {
+		database beta {
+			attach own /data/site-own.db
+		}
+	}
+	respond "b"
+}
+CADDY
+RESP=$(docker run --rm -v "$TMP:/data" -v "$TMP/Caddyfile.noname:/etc/caddy/Caddyfile:ro" "$IMAGE" \
+	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
+check "a route must name its database when several exist" 'several databases are declared' "$RESP"
+
+# A handler naming a database that does not exist is a config error.
+cat > "$TMP/Caddyfile.nodb" << 'CADDY'
+{
+	admin off
+	sqlite {
+	}
+}
+
+http://site-a.localhost:8081 {
+	sqlite {
+		database alpha {
+			attach site /data/site.db
+		}
+	}
+	handle {
+		sqlite {
+			database nope
+			query  "SELECT 1"
+			output json
+		}
+	}
+}
+CADDY
+RESP=$(docker run --rm -v "$TMP:/data" -v "$TMP/Caddyfile.nodb:/etc/caddy/Caddyfile:ro" "$IMAGE" \
+	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
+check "an unknown database is rejected at provision" 'unknown database' "$RESP"
+
+# A database with a bad knob must fail parsing, not start silently.
+cat > "$TMP/Caddyfile.badknob" << 'CADDY'
+{
+	admin off
+}
+
+http://site-a.localhost:8081 {
+	sqlite {
+		database alpha {
+			attach site /data/site.db {
+				migrate /data/site-migrations
+				batch_size 0
+			}
+	}
 	}
 	respond "ok"
 }
 CADDY
-RESP=$(docker run --rm -v "$TMP/Caddyfile.badknob:/etc/caddy/Caddyfile:ro" "$IMAGE" \
+RESP=$(docker run --rm -v "$TMP:/data" -v "$TMP/Caddyfile.badknob:/etc/caddy/Caddyfile:ro" "$IMAGE" \
 	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
-check "invalid per-site knob is rejected" 'batch_size' "$RESP"
+check "invalid per-database knob is rejected" 'batch_size' "$RESP"
 
 # ── Test 12: template function ─────────────────────────
 echo ""
@@ -660,7 +881,9 @@ cat > "$TMP/neg-unqualified.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db app /data/test.db
+		database default {
+			attach app /data/test.db
+		}
 	}
 }
 :8080 {
@@ -677,8 +900,10 @@ cat > "$TMP/neg-readonly-write.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db ro /data/ro.db {
-			readonly
+		database default {
+			attach ro /data/ro.db {
+				readonly
+			}
 		}
 	}
 }
@@ -696,7 +921,9 @@ cat > "$TMP/neg-unknown-schema.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db app /data/test.db
+		database default {
+			attach app /data/test.db
+		}
 	}
 }
 :8080 {
@@ -713,8 +940,10 @@ cat > "$TMP/neg-two-schemas.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db app   /data/test.db
-		db extra /data/extra.db
+		database default {
+			attach app   /data/test.db
+			attach extra /data/extra.db
+		}
 	}
 }
 :8080 {
@@ -731,11 +960,13 @@ cat > "$TMP/neg-readonly-backup.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db ro /data/ro.db {
-			readonly
-			backup {
-				schedule @daily
-				dir      /data/backups
+		database default {
+			attach ro /data/ro.db {
+				readonly
+				backup {
+					schedule @daily
+					dir      /data/backups
+				}
 			}
 		}
 	}
@@ -746,7 +977,9 @@ cat > "$TMP/neg-bind-missing.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db app /data/test.db
+		database default {
+			attach app /data/test.db
+		}
 	}
 }
 :8080 {
@@ -764,7 +997,9 @@ cat > "$TMP/neg-bind-unused.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db app /data/test.db
+		database default {
+			attach app /data/test.db
+		}
 	}
 }
 :8080 {
@@ -784,7 +1019,9 @@ cat > "$TMP/neg-use.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db app /data/test.db
+		database default {
+			attach app /data/test.db
+		}
 	}
 }
 :8080 {
@@ -802,7 +1039,9 @@ cat > "$TMP/neg-env.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db envtest /data/{env.CADDYSQLITE_E2E_UNSET}.db
+		database default {
+			attach envtest /data/{env.CADDYSQLITE_E2E_UNSET}.db
+		}
 	}
 }
 :8080 {
@@ -814,11 +1053,13 @@ cat > "$TMP/neg-method.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db app /data/test.db {
-			backup {
-				method   cp
-				schedule @daily
-				dir      /data/backups
+		database default {
+			attach app /data/test.db {
+				backup {
+					method   cp
+					schedule @daily
+					dir      /data/backups
+				}
 			}
 		}
 	}
@@ -829,7 +1070,9 @@ cat > "$TMP/neg-continue-output.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
-		db app /data/test.db
+		database default {
+			attach app /data/test.db
+		}
 	}
 }
 :8080 {

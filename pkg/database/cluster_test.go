@@ -3,10 +3,13 @@ package database
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/frinknet/caddy-sqlite/pkg/cache"
 )
 
 func openTestCluster(t *testing.T, profile Profile) (*Cluster, string, string) {
@@ -444,5 +447,117 @@ func TestClusterUnqualifiedStatementUsesEngineTimeout(t *testing.T) {
 	c, _, _ := openTestCluster(t, Profile{Timeout: 250 * time.Millisecond})
 	if got := c.profileFor(c.schemasOf(`SELECT 1`), "").Timeout; got != 250*time.Millisecond {
 		t.Fatalf("timeout = %s, want the engine default", got)
+	}
+}
+
+func TestClusterCacheMaxIsPerSchemaInsideOneCache(t *testing.T) {
+	dir := t.TempDir()
+	appPath := filepath.Join(dir, "app.db")
+	mediaPath := filepath.Join(dir, "media.db")
+	openFile(t, appPath).Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)`)
+	openFile(t, mediaPath).Exec(`CREATE TABLE assets (id INTEGER PRIMARY KEY, name TEXT)`)
+
+	c, err := OpenCluster(context.Background(),
+		[]Attach{{Schema: "app", Path: appPath}, {Schema: "media", Path: mediaPath}},
+		[]string{"app", "media"},
+		Profile{BatchSize: 8, BatchTimeout: 5 * time.Millisecond, CacheTTL: time.Minute, CacheMax: 100},
+		map[string]Profile{
+			"app":   {BatchSize: 8, BatchTimeout: 5 * time.Millisecond, CacheTTL: time.Minute, CacheMax: 2},
+			"media": {BatchSize: 8, BatchTimeout: 5 * time.Millisecond, CacheTTL: time.Minute, CacheMax: 100},
+		})
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+	t.Cleanup(func() { c.Close() })
+	ctx := context.Background()
+
+	if _, err := c.WriteStmt(ctx, "media", `INSERT INTO media.assets (id, name) VALUES (1, 'logo')`, nil, false); err != nil {
+		t.Fatalf("seed media: %v", err)
+	}
+	if _, err := c.QueryCached(ctx, `SELECT name FROM media.assets WHERE id = 1`, nil); err != nil {
+		t.Fatalf("warm media: %v", err)
+	}
+
+	// Three distinct app reads against a two-entry budget: the oldest app
+	// entry goes, and the media entry stays.
+	for i := 1; i <= 3; i++ {
+		if _, err := c.QueryCached(ctx, `SELECT body FROM app.notes WHERE id = `+itoa(i), nil); err != nil {
+			t.Fatalf("read app %d: %v", i, err)
+		}
+	}
+	if _, ok := c.cache.Get(cacheKeyFor(c, `SELECT body FROM app.notes WHERE id = 1`)); ok {
+		t.Fatal("app exceeded its cache_max: its first entry must be evicted")
+	}
+	if _, ok := c.cache.Get(cacheKeyFor(c, `SELECT name FROM media.assets WHERE id = 1`)); !ok {
+		t.Fatal("an app write to the cache must not evict a media entry")
+	}
+}
+
+func cacheKeyFor(c *Cluster, sqlText string) uint64 {
+	return cache.Key(c.foldGens(c.schemasOf(sqlText)), sqlText, nil)
+}
+
+func itoa(i int) string {
+	return strconv.Itoa(i)
+}
+
+func TestClusterScratchIsSharedAcrossConnections(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.db")
+	db := openFile(t, path)
+	db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY)`)
+	db.Close()
+
+	c, err := OpenCluster(context.Background(),
+		[]Attach{
+			{Schema: "app", Path: path},
+			{Schema: ScratchAttachName(), Path: ScratchURI("alpha")},
+		},
+		[]string{"app", ScratchAttachName()},
+		Profile{BatchSize: 8, BatchTimeout: 5 * time.Millisecond},
+		nil)
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+	defer c.Close()
+	ctx := context.Background()
+
+	// A write through one pooled connection must be visible to a read that
+	// lands on another: the scratch is shared by the whole cluster.
+	if _, err := c.WriteStmt(ctx, ScratchAttachName(),
+		`CREATE TABLE IF NOT EXISTS temp.hits (id INTEGER PRIMARY KEY)`, nil, false); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := c.WriteStmt(ctx, ScratchAttachName(),
+		`INSERT INTO temp.hits (id) VALUES (1)`, nil, false); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	rows, err := c.QueryDirect(ctx, `SELECT COUNT(*) AS n FROM temp.hits`, nil)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if rows[0]["n"] != int64(1) {
+		t.Fatalf("count = %v, want 1: the scratch must be shared", rows[0]["n"])
+	}
+}
+
+func TestClusterWithoutScratchHasNoTemp(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.db")
+	db := openFile(t, path)
+	db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY)`)
+	db.Close()
+
+	c, err := OpenCluster(context.Background(),
+		[]Attach{{Schema: "app", Path: path}},
+		[]string{"app"},
+		Profile{}, nil)
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+	defer c.Close()
+
+	if _, err := c.QueryDirect(context.Background(), `SELECT COUNT(*) FROM temp.hits`, nil); err == nil {
+		t.Fatal("a cluster with no temp block must have no scratch schema")
 	}
 }

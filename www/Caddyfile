@@ -4,24 +4,12 @@
 	admin localhost:2019
 
 	sqlite {
-		# Engine-wide: one read pool, one cache, one write-batching policy.
+		# Defaults inherited by every database and every attach.
 		batch_size    128
 		batch_timeout 5ms
 		cache_ttl     5s
 		cache_max     1000
 		timeout       30s
-
-		# Declaring a database attaches it as a schema. Queries address it as
-		# app.notes; unqualified names hit the in-memory scratch (main.*).
-		db app /var/lib/caddy/app.db {
-			migrate  /srv/www/migrations
-			optimize 24h
-		}
-
-		# The scratch schema: no file, rebuilt from migrations on every start.
-		db main {
-			migrate /srv/www/scratch-migrations
-		}
 	}
 }
 
@@ -32,6 +20,19 @@
 import /etc/caddy/rest.caddyfile
 
 :80 {
+	# A database is one read pool, one cache and one in-memory scratch. Its
+	# schemas are attached: app.notes, and temp.* for the scratch.
+	sqlite {
+		database main {
+			cache_max 1000
+
+			attach app /var/lib/caddy/app.db {
+				migrate  /srv/www/migrations
+				optimize 24h
+			}
+		}
+	}
+
 	# The snippet needs the method matchers declared once per site; matcher
 	# names are unique per site, so a snippet cannot declare them itself.
 	@get    method GET
@@ -52,7 +53,8 @@ import /etc/caddy/rest.caddyfile
 	# invalidate and no restart keeps.
 	handle /api/audit {
 		sqlite {
-			query    "INSERT INTO main.audit (path) VALUES (?)"
+			database     main
+			query    "INSERT INTO temp.audit (path) VALUES (?)"
 			bind     1 {http.request.uri.path}
 			continue
 		}
@@ -63,6 +65,7 @@ import /etc/caddy/rest.caddyfile
 	# aggregate that any write anywhere invalidates.
 	handle /api/health {
 		sqlite {
+			database main
 			query  "SELECT COUNT(*) AS notes FROM app.notes"
 			output json
 		}

@@ -9,12 +9,12 @@ func TestTemplateQueryReads(t *testing.T) {
 	engine := newTestEngine(t, testProfile())
 	m := &SQLiteTemplateFuncs{engine: engine}
 
-	if _, err := engine.Cluster().WriteStmt(context.Background(), "app",
+	if _, err := engine.testSite().Cluster().WriteStmt(context.Background(), "app",
 		`INSERT INTO app.notes (body) VALUES ('first'), ('second')`, nil, false); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
-	got, err := m.query(`SELECT id, body FROM app.notes ORDER BY id`)
+	got, err := m.query(defaultCluster, `SELECT id, body FROM app.notes ORDER BY id`)
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
@@ -32,15 +32,15 @@ func TestTemplateQueryJoinsAcrossSchemas(t *testing.T) {
 	m := &SQLiteTemplateFuncs{engine: engine}
 	ctx := context.Background()
 
-	if _, err := engine.Cluster().WriteStmt(ctx, "media", `INSERT INTO media.assets (name) VALUES ('logo')`, nil, false); err != nil {
+	if _, err := engine.testSite().Cluster().WriteStmt(ctx, "media", `INSERT INTO media.assets (name) VALUES ('logo')`, nil, false); err != nil {
 		t.Fatalf("seed media: %v", err)
 	}
-	if _, err := engine.Cluster().WriteStmt(ctx, "app",
+	if _, err := engine.testSite().Cluster().WriteStmt(ctx, "app",
 		`INSERT INTO app.notes (body, asset_id) VALUES ('hello', 1)`, nil, false); err != nil {
 		t.Fatalf("seed app: %v", err)
 	}
 
-	got, err := m.query(`SELECT n.body, m.name AS asset FROM app.notes n JOIN media.assets m ON m.id = n.asset_id`)
+	got, err := m.query(defaultCluster, `SELECT n.body, m.name AS asset FROM app.notes n JOIN media.assets m ON m.id = n.asset_id`)
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -54,12 +54,12 @@ func TestTemplateQueryPositionalArgs(t *testing.T) {
 	engine := newTestEngine(t, testProfile())
 	m := &SQLiteTemplateFuncs{engine: engine}
 
-	if _, err := engine.Cluster().WriteStmt(context.Background(), "app",
+	if _, err := engine.testSite().Cluster().WriteStmt(context.Background(), "app",
 		`INSERT INTO app.notes (body) VALUES ('one'), ('two')`, nil, false); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
-	got, err := m.query(`SELECT body FROM app.notes WHERE id = ?`, int64(2))
+	got, err := m.query(defaultCluster, `SELECT body FROM app.notes WHERE id = ?`, int64(2))
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestTemplateQueryPositionalArgs(t *testing.T) {
 func TestTemplateQueryWriteInvalidatesCache(t *testing.T) {
 	engine := newTestEngine(t, testProfile())
 	m := &SQLiteTemplateFuncs{engine: engine}
-	before, err := m.query(`SELECT COUNT(*) AS n FROM app.notes`)
+	before, err := m.query(defaultCluster, `SELECT COUNT(*) AS n FROM app.notes`)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -80,18 +80,18 @@ func TestTemplateQueryWriteInvalidatesCache(t *testing.T) {
 		t.Fatalf("n = %v, want 0", n)
 	}
 
-	out, err := m.query(`INSERT INTO app.notes (body) VALUES ('tpl')`)
+	out, err := m.query(defaultCluster, `INSERT INTO app.notes (body) VALUES ('tpl')`)
 	if err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	if rows, ok := out.([]map[string]any); !ok || len(rows) != 0 {
 		t.Fatalf("non-RETURNING write returned %#v, want an empty slice", out)
 	}
-	if got := engine.Cluster().GenFor("app"); got == 0 {
+	if got := engine.testSite().Cluster().GenFor("app"); got == 0 {
 		t.Fatal("a template write must bump the generation counter of the schema it wrote")
 	}
 
-	after, err := m.query(`SELECT COUNT(*) AS n FROM app.notes`)
+	after, err := m.query(defaultCluster, `SELECT COUNT(*) AS n FROM app.notes`)
 	if err != nil {
 		t.Fatalf("read after write: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestTemplateQueryWriteNeedsSchema(t *testing.T) {
 	engine := newTestEngine(t, testProfile())
 	m := &SQLiteTemplateFuncs{engine: engine}
 
-	if _, err := m.query(`INSERT INTO notes (body) VALUES ('x')`); err == nil {
+	if _, err := m.query(defaultCluster, `INSERT INTO notes (body) VALUES ('x')`); err == nil {
 		t.Fatal("an unqualified write must fail")
 	}
 }
@@ -113,13 +113,25 @@ func TestTemplateQueryRejectsBadInput(t *testing.T) {
 	engine := newTestEngine(t, testProfile())
 	m := &SQLiteTemplateFuncs{engine: engine}
 
-	if _, err := m.query(`NOT SQL AT ALL`); err == nil {
+	if _, err := m.query(defaultCluster, `NOT SQL AT ALL`); err == nil {
 		t.Fatal("expected an unclassifiable statement to fail")
 	}
-	if _, err := m.query(`SELECT 1 FROM app.no_such_table`); err == nil {
+	if _, err := m.query(defaultCluster, `SELECT 1 FROM app.no_such_table`); err == nil {
 		t.Fatal("expected a missing table to fail")
 	}
-	if _, err := m.query(`INSERT INTO nope.t (x) VALUES (1)`); err == nil {
+	if _, err := m.query(defaultCluster, `INSERT INTO nope.t (x) VALUES (1)`); err == nil {
 		t.Fatal("expected an unknown schema to fail")
+	}
+}
+
+func TestTemplateQueryNamesItsCluster(t *testing.T) {
+	engine := newTestEngine(t, testProfile())
+	m := &SQLiteTemplateFuncs{engine: engine}
+
+	if _, err := m.query("nope", `SELECT 1`); err == nil {
+		t.Fatal("an unknown cluster must be an error")
+	}
+	if _, err := m.query(defaultCluster, `SELECT 1 AS n`); err != nil {
+		t.Fatalf("the named cluster must run the statement: %v", err)
 	}
 }

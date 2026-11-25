@@ -14,33 +14,46 @@ interpolation and no application server.
 - **One statement per request.** `sqlite` runs exactly one classified SQL
   statement and serialises the result. No ORM, no query builder, no migrations
   DSL — just the SQL you wrote, bound with parameters.
-- **Writes are batched.** Concurrent writes to the same database are grouped
-  into a single transaction, so write-heavy endpoints do not serialise into one
-  commit per request.
-- **Reads are cached.** One shared LRU per process, invalidated the moment a
-  write commits.
-- **Every declared database is attached as a schema**, so a single query can join
-  across databases — and unqualified names land in an in-memory scratch schema.
-- **Read-only databases are a hard guarantee**, migrations run once at boot, and
+- **Writes are batched.** Concurrent writes to the same schema are grouped into a
+  single transaction, so write-heavy endpoints do not serialise into one commit
+  per request.
+- **Reads are cached.** One LRU per database, keyed by the schemas a statement
+  names, so a write only evicts the entries that read that schema.
+- **Schemas join across files.** Every schema in a database is attached to that
+  database's pool, so one query can join them; unqualified names reach the
+  in-memory scratch.
+- **Read-only schemas are a hard guarantee**, migrations run once at boot, and
   backups use `VACUUM INTO`.
+- **A database is the unit of isolation.** Sites that declare the same database
+  name share one pool, cache and scratch; different names never see each other.
 
 ## Naming
 
 `sqlite` is both the global declaration block and the per-route handler. Caddy
 keeps global options and handler directives in separate registries, so the same
 word is unambiguous by position: at the top of the Caddyfile it declares
-databases, inside a site it runs one statement.
+databases and their schemas, inside a site it runs one statement.
+
+The vocabulary follows SQLite's own:
+
+- a **database** is one pool, one cache and one optional `temp` scratch;
+- a **schema** is one file attached into that database, addressed as
+  `<schema>.<table>`;
+- **`temp`** is the database's shared in-memory scratch.
 
 ```caddyfile
 {
 	sqlite {
-		db app /var/lib/caddy/app.db
+		database main {
+			attach app /var/lib/caddy/app.db
+		}
 	}
 }
 
 example.com {
 	handle /api/notes {
 		sqlite {
+			database main
 			query  "SELECT id, body FROM app.notes ORDER BY id DESC"
 			output json
 		}
@@ -48,31 +61,35 @@ example.com {
 }
 ```
 
-## In-memory databases
+## In-memory scratch
 
-The scratch schema is the read pool's own `main`: a shared in-memory database
-addressed as `main.*`. It is never written to disk and never migrated by itself —
-you give it tables with a `db main { migrate <dir> }` block:
+A database with a `temp { ... }` block gets a shared in-memory space. Every
+connection in that database sees the same tables, so a row written by one request
+is readable by the next, and the space dies with the database (reload wipes it).
+`migrate <dir>` is optional and runs once at provision:
 
 ```caddyfile
 sqlite {
-	db main {
-		migrate /srv/www/scratch-migrations
+	database main {
+		attach app /var/lib/caddy/app.db
+
+		temp {
+			migrate /srv/www/scratch-migrations
+		}
 	}
 }
 ```
 
-Because it lives in memory, its contents disappear on reload. Use it for
-cross-request scratch — counters, memoized lookups, an idempotency key — not for
-anything you need after a restart.
+A database with no `temp` block has no scratch schema at all, and `temp.x` in SQL
+fails with SQLite's own `no such table`. `attach temp` is rejected: the scratch
+space is declared with the `temp` block, not attached as a file.
 
 ## Directives
 
 ### `sqlite` — global block
 
-Sets the defaults every declared database inherits. It may also declare
-databases with `db`, but the preferred place for a database is the site that
-owns it (see `sqlite_db` below).
+Sets the defaults every database and attach inherits. Databases may be declared
+here or inside a site (see below).
 
 ```caddyfile
 sqlite {
@@ -82,47 +99,50 @@ sqlite {
 	cache_max     <int>       # default 1000
 	timeout       <duration>  # default 0 (no deadline)
 
-	db <name> <file> {
-		migrate  <dir>            # directory of NNNN_*.sql files
-		readonly                  # migrate once on open, then serve mode=ro
-		optimize <duration>       # e.g. 24h
-		backup { ... }
-	}
-
-	db main {
-		migrate <dir>             # the in-memory scratch schema: no file
+	database <name> {
+		attach <name> <file> {
+			migrate  <dir>
+			readonly
+			optimize <duration>
+			backup { ... }
+		}
 	}
 }
 ```
 
-The global block is optional when every database is declared with a site-level
-`sqlite_db`.
+The global block holds only defaults once sites declare databases.
 
-### `sqlite_db` — site-level database declaration
+### `database` — one pool, its cache and its schemas
 
-Declares a database inside a site. The grammar is identical to a `db` block, and
-a database can move between the two without editing its knobs. Declaring is
-still attaching: every `sqlite_db`, wherever it sits, is attached to the one
-shared read pool, so cross-schema joins keep working.
+A database is the unit of sharing: one read pool, one query cache, one in-memory
+`temp` scratch. Declare it inside a site, with its schemas:
 
 ```caddyfile
 shop.example.com {
-	sqlite_db shop /var/lib/caddy/shop.db {
-		migrate        /srv/www/shop/migrations
-		optimize       24h
-		cache_ttl      30s        # overrides the global default for shop only
-		batch_size     32
-		backup {
-			schedule "0 3 * * *"
-			dir      /srv/backups
-			retain   7
+	sqlite {
+		database alpha {
+			cache_ttl 30s      # database default for attaches that omit it
+			cache_max 2000     # this database's cache size
+
+		attach shop /var/lib/caddy/shop.db {
+			migrate        /srv/www/shop/migrations
+			optimize       24h
+			batch_size     32
+			backup {
+				schedule "0 3 * * *"
+				dir      /srv/backups
+				retain   7
+			}
+		}
+
+		temp {
+			migrate /srv/www/scratch-migrations
 		}
 	}
 
-	sqlite_db orders /var/lib/caddy/orders.db { batch_size 16 }
-
 	handle /api/items {
 		sqlite {
+			database alpha         # this route runs in database alpha
 			query  "SELECT id, name FROM shop.items"
 			output json
 		}
@@ -130,9 +150,22 @@ shop.example.com {
 }
 ```
 
-A site may declare any number of databases, and several sites may declare
-different databases. Two declarations of the same schema name, or two schemas
-pointing at the same file, is a provision error.
+- A route names its database with `database <name>` inside its `sqlite { }` block.
+  A database name is any string without whitespace.
+  With exactly one database in the config the name may be omitted; with several it
+  is required.
+- Databases declared together share a pool, so they can be joined in one query.
+  Databases in different `database` blocks cannot see each other; naming another
+database's schema is rejected at provision.
+- **Two sites may declare the same database name, and then they share it**: the
+  databases join one pool and one cache. A database name declared twice inside
+  one database, or two schemas pointing at one file, is a provision error.
+- The same `database` block is accepted in the global `sqlite { }` block; a
+  Caddyfile that declares no site-level database uses one named `default`.
+
+A bare `sqlite { }` in the global options block only asserts that the app exists;
+it is there so a Caddyfile whose databases are all declared in sites still
+provisions the app.
 
 **Every tuning knob except the cache size is per database.** A database that
 does not name a knob inherits the global default:
@@ -142,32 +175,42 @@ does not name a knob inherits the global default:
 | `batch_size`, `batch_timeout` | per database | Writes are already batched per schema. |
 | `cache_ttl` | per database | Owned by the schema, not the process. |
 | `timeout` | per database | A statement gets the longest deadline among the schemas it names. |
-| `cache_max` | process-wide | One LRU; per-database limits would multiply the bound. |
+| `cache_max` | per database, and per attach within it | The database's LRU size, and how much of it one schema may occupy. |
 
 A query that names more than one schema takes the **minimum** `cache_ttl` of
 those schemas, so no cached entry outlives its shortest-lived source, and the
 **maximum** `timeout`, so a join is not clipped by its strictest participant.
+Its cache entry is charged to the first schema the SQL names, so one row never
+counts against two `cache_max` budgets.
+
+`cache_max` on the `database` block sizes that database's LRU; the same knob on
+an `attach` block caps how many entries of the database's LRU that schema may
+occupy (never above the database bound). One busy schema therefore evicts from
+its own share instead of another schema's working set, and one busy database never
+evicts another database's entries, because each database has its own cache.
 
 | Option | Type | Default | Notes |
 |---|---|---|---|
 | `batch_size` | int | `128` | Writes per transaction, applied per database. |
 | `batch_timeout` | duration | `5ms` | How long a batch waits before committing. |
 | `cache_ttl` | duration | `5s` | TTL of the shared read cache. `0` disables it. |
-| `cache_max` | int | `1000` | Entries in the shared cache. |
+| `cache_max` | int | `1000` | Entries in the database's cache; per database, caps that schema's share. |
 | `timeout` | duration | disabled | Deadline for every statement: reads, writes, `dynamic`, templates and background jobs. |
-| `db <name> <file>` | — | — | Declares a database. `<name>` is the schema every query uses; `<file>` is the SQLite file. |
+| `database <name>` | — | — | One pool, one cache, one optional scratch. The name is any string without whitespace. |
+| `attach <name> <file>` | — | — | Mounts a file as a schema. `<name>` is what queries use. |
 | `migrate <dir>` | — | disabled | Required arg. Reads `.sql` files from `<dir>` at startup. |
 | `readonly` | flag | false | Migrate once on open, then attach `mode=ro`. |
 | `optimize <dur>` | duration | disabled | Runs `PRAGMA optimize` on that database's writer. |
 | `backup { ... }` | block | — | Scheduled online backup. |
 
-**Database names** are SQLite schema names, so they must be identifiers, and
-`main` and `temp` are reserved. Declaring is attaching: there is no separate
-attach step, and every declared database is visible to every query.
+**Attach names** are SQLite schema names and must be identifiers; `main` and
+`temp` are reserved, and `_` is reserved for a future per-connection space.
+Declaring is attaching: there is no separate attach step, and every schema in a
+database is visible to every query in that database.
 
 **Schema names are matched the way SQLite matches them: case-insensitively.**
 `INSERT INTO "APP".notes`, `App.notes` and `app.notes` all route to the declared
-`app`, and `MAIN.hits` reaches the scratch schema. A name that matches no
+`app`, and `TEMP.hits` reaches the scratch schema. A name that matches no
 declaration is a config error, as is a write to a `readonly` one.
 
 **Path resolution:** `<file>` is literal. `{env.X}` placeholders resolve from the
@@ -242,7 +285,7 @@ Leading and inline `--` and `/* */` comments are stripped before classification.
 from the statement itself — `INSERT/REPLACE INTO`, `UPDATE`, `DELETE FROM`,
 `CREATE`/`DROP`/`ALTER`/`REINDEX`/`ANALYZE`, `VACUUM <schema>` — and enforced:
 
-- no schema → config error (`writes must name a schema`); use `main.` for scratch;
+- no schema → config error (`writes must name a schema`); use `temp.` for scratch;
 - a `readonly` database → config error;
 - two schemas in one statement → config error, because SQLite cannot make a
   transaction spanning attached databases atomic in WAL mode, and batching would
@@ -427,7 +470,9 @@ sqlite {
 
 ## Caching
 
-- One LRU per process, keyed by `FNV64a(schema generations, sqlText, args)`.
+- One LRU per database, keyed by `FNV64a(schema generations, sqlText, args)`.
+  A database is one pool and one cache, so two databases never share entries and
+  one busy database cannot evict another's working set.
 - Every schema has its own generation counter, bumped by the commits that write
   it. A cached read folds in the counters of the schemas its SQL names, so a
   write to `media` evicts the entries that read `media` — including a join that
@@ -435,13 +480,17 @@ sqlite {
 - The schema set comes from a token scan of the statement. A dependency the scan
   cannot see (a view's underlying tables, for example) is not tracked; name the
   schema in the SQL, or set `cache 0` on that handler.
-- TTL is the minimum `cache_ttl` of the schemas the statement names.
+- TTL is the minimum `cache_ttl` of the schemas the statement names. The entry
+  is charged to the first schema named, whose `cache_max` caps that schema's
+  share of the database's LRU; the database's own `cache_max` bounds the whole
+  LRU.
 - Results over 100 rows are not cached.
 - Single-flight: N concurrent misses on the same key run one query, and the rest
   wait for its result.
 - `cache 0` bypasses the cache for that handler only; it doesn't evict other
   callers' entries.
-- Template reads share the same cache; template writes bump the generation.
+- Template reads share their database's cache; template writes bump the
+  generation of the schema they wrote.
 - External writers (`sqlite3` CLI, cron) don't bump the generation — staleness is
   bounded by `cache_ttl`.
 
@@ -469,11 +518,15 @@ single read transaction, handles WAL correctly, and writes a defragmented file
 a live SQLite database — `cp` of a live file is not.
 
 ```caddyfile
-db media /srv/media.db {
-	backup {
-		schedule 0 3 * * *       # cron: 03:00 daily
-		dir      /srv/backups
-		retain   7               # keep 7 most recent; 0 = unlimited
+sqlite {
+	database main {
+		attach media /srv/media.db {
+			backup {
+				schedule 0 3 * * *   # cron: 03:00 daily
+				dir      /srv/backups
+				retain   7           # keep 7 most recent; 0 = unlimited
+			}
+		}
 	}
 }
 ```
@@ -506,8 +559,9 @@ Caddy is stopped. Backups are for recovery, not hot-standby.
 ## Template function
 
 Registered as `http.handlers.templates.functions.sqlite` for the `templates`
-middleware. Positional arguments only, and **no database argument** — the schema in
-the SQL says where the data lives.
+middleware. Positional arguments only, and the **first argument names the
+database** — a template function receives no route context, so the database cannot
+be inferred.
 
 ```caddyfile
 templates {
@@ -518,14 +572,15 @@ templates {
 ```
 
 ```html
-{{ range sqlite "SELECT name, email FROM app.users WHERE tenant = ? AND status = ?" .Tenant "active" }}
+{{ range sqlite "main" "SELECT name, email FROM app.users WHERE tenant = ? AND status = ?" .Tenant "active" }}
 	<li>{{ .name }} — {{ .email }}</li>
 {{ end }}
 ```
 
 **Behavior:**
 
-- Arg 1: SQL.
+- Arg 1: the database name, declared with `database` in the config.
+- Arg 2: SQL.
 - Remaining args: bound positionally to `?`.
 - Returns `[]map[string]any` — same shape as `sqlite` rows.
 
@@ -549,10 +604,14 @@ Acceptable for template rendering.
 ## Optimize
 
 ```caddyfile
-db app /var/lib/caddy/app.db {
-	optimize          # bare: the default interval
-	optimize 6h       # or an explicit one
-	optimize 0        # off
+sqlite {
+	database main {
+		attach app /var/lib/caddy/app.db {
+			optimize          # bare: the default interval
+			optimize 6h       # or an explicit one
+			optimize 0        # off
+		}
+	}
 }
 ```
 
@@ -621,23 +680,25 @@ Read-only opens set `mode=ro` and skip WAL/sync/mmap.
 
 ### Connection pool (set by the module)
 
-One pool for all reads: `SetMaxOpenConns = SetMaxIdleConns = min(NumCPU, 8) * 2 + 1`,
-`SetConnMaxLifetime(0)`. Every connection carries every declared database as an
-attached schema, established when the connection is created (SQLite's `ATTACH` is
+One pool **per database**: `SetMaxOpenConns = SetMaxIdleConns = min(NumCPU, 8) * 2 + 1`,
+`SetConnMaxLifetime(0)`. Every connection in that pool carries the database's
+schemas, established when the connection is created (SQLite's `ATTACH` is
 per-connection state), which costs roughly 50-135 µs per attached file once per
-connection and nothing per query.
+connection and nothing per query. Two databases have two pools, so their
+connections, page caches and WAL snapshots are independent.
 
 ### Per-database knobs
 
-`batch_size`, `batch_timeout` (writes), `cache_ttl`, `timeout`, `migrate`,
-`readonly`, `optimize`, `backup`. Set them on a `sqlite_db` (or `db`) block;
-anything unnamed falls back to the global block. Writes are batched per database,
-so one busy schema does not delay another's commits.
+On the `database` block: `cache_max`, plus defaults (`batch_size`,
+`batch_timeout`, `cache_ttl`, `timeout`) for the schemas that omit them. On an
+`attach` block: `migrate`, `readonly`, `optimize`, `backup`, and any of the
+defaults it overrides. Anything unnamed falls back to the global block. Writes
+are batched per schema, so one busy schema does not delay another's commits.
 
 ### Handler knobs
 
-`cache 0` and `status` per handler. `cache_max` is process-wide; every other
-refresh knob scopes to a database.
+`cache 0` and `status` per handler. Every refresh knob, `cache_max` included,
+scopes to a database; the cache is one LRU per database, not one per process.
 
 ## Reusable REST pattern
 
@@ -711,19 +772,18 @@ accepted by the snippet.
 		cache_max     1000
 		timeout       30s
 
-		db app /var/lib/caddy/app.db {
-			migrate  /srv/www/migrations
-			optimize 24h
+		database main {
+			attach app /var/lib/caddy/app.db {
+				migrate  /srv/www/migrations
+				optimize 24h
+			}
+
+			attach media /srv/media.db {
+				migrate  /srv/www/media-migrations
+				readonly
+			}
 		}
 
-		db media /srv/media.db {
-			migrate  /srv/www/media-migrations
-			readonly
-		}
-
-		db main {
-			migrate /srv/www/scratch-migrations
-		}
 	}
 }
 
@@ -731,6 +791,7 @@ example.com {
 	# Read, cached, joining two schemas.
 	handle /api/notes {
 		sqlite {
+			database main
 			query  "SELECT n.id, n.body, m.name AS asset
 			        FROM app.notes n LEFT JOIN media.assets m ON m.id = n.asset_id
 			        ORDER BY n.id DESC"
@@ -741,6 +802,7 @@ example.com {
 	# Write through app's batcher.
 	handle /api/notes/add {
 		sqlite {
+			database main
 			query  "INSERT INTO app.notes (body) VALUES (json_extract(:body, '$.body'))
 			        RETURNING id, body, created_at"
 			bind   body {http.request.body}
@@ -752,6 +814,7 @@ example.com {
 	# The database calling out, inside the statement.
 	handle /api/notes/sync {
 		sqlite {
+			database main
 			query  "INSERT INTO app.notes (body) VALUES (http_get(json_extract(:body, '$.url')))"
 			bind   body {http.request.body}
 			output json
@@ -761,7 +824,8 @@ example.com {
 	# Scratch: per-process counters, gone on reload.
 	handle /api/hit {
 		sqlite {
-			query  "INSERT INTO main.hits (path) VALUES (?) RETURNING id"
+			database main
+			query  "INSERT INTO temp.hits (path) VALUES (?) RETURNING id"
 			bind   1 {http.request.uri.path}
 			output json
 		}
@@ -770,6 +834,7 @@ example.com {
 	# Fire and forget, answered by the next handler.
 	handle /api/events {
 		sqlite {
+			database main
 			query    "INSERT INTO app.events (kind) VALUES (:kind)"
 			bind     kind {http.request.body}
 			continue
@@ -785,9 +850,13 @@ example.com {
   `pkg/database`, which has **no Caddy imports** and is testable on its own.
 - Only `pkg/plugin` imports Caddy: the global option parser, the handler, the
   template function, bind resolution and output serialization.
-- Reads run on one pool whose connections carry every schema; writes route to the
-  owning schema's batcher, which keeps every batch inside a single file and so
-  keeps commits atomic.
+- Reads run on the database's pool, whose connections carry that database's
+  schemas; writes route to the owning schema's batcher, which keeps every batch
+  inside a single file and so keeps commits atomic.
+- A `database` block is one `database.Cluster`: one pool, one cache, one optional
+  `temp` attach. Two blocks with the same name merge into one cluster, which is
+  how two sites share a database; a schema name declared twice inside one cluster
+  is a provision error.
 - `test/unit.sh` runs `gofmt`, `go vet` and the unit tests in the builder image;
   it never touches a host Go toolchain.
 - `test/e2e.sh` runs the built image and exercises every endpoint, output format,
@@ -808,16 +877,18 @@ sh test/e2e.sh                   # runs the end-to-end suite against that image
 1. **No `use`, and no unqualified tables.** Every query names its schema, and
    unqualified names land in the in-memory scratch. A forgotten qualifier is a
    runtime `no such table` for reads and a config error for writes.
-2. **One write, one schema.** A statement that writes to two schemas is rejected,
+2. **A route is bound to one database.** It names that database with `database`
+   and may only use that database's schemas; naming another database's schema is
+   a provision error, not a cross-database query.
+3. **One write, one schema.** A statement that writes to two schemas is rejected,
    because SQLite cannot make a transaction across attached databases atomic in
    WAL mode.
-3. **`readonly` needs write access once.** Migrations are applied on open, then the
-   file is served `mode=ro`. A genuinely read-only mount fails at startup with a
-   message saying so.
-4. **The read cache is process-wide.** A write to any schema invalidates cached
-   reads of all of them.
-5. **The scratch schema is transient.** It lives in memory with the read pool and
-   is empty after a reload.
+4. **`readonly` needs write access once.** Migrations are applied on open, then
+   the file is served `mode=ro`. A genuinely read-only mount fails at startup
+   with a message saying so.
+5. **The scratch is per database and in memory.** A `temp` table is shared by
+  the connections of its own database and is empty after a reload. A database
+  with no `temp` block has no scratch at all.
 6. **Errors go to logs, not responses.** Driver errors name tables and columns;
    clients get the format-appropriate error body. The one exception is a bind
    error, which the chain sees as an error rather than a body.
@@ -826,26 +897,21 @@ sh test/e2e.sh                   # runs the end-to-end suite against that image
    untrusted hosts.
 8. **CSV errors are blank-bodied; plain errors are the error text.** Clients must
    check the status code to distinguish success from failure.
-9. **`dynamic` requires exactly one row.** Zero rows or more than one is a `500`
-   with an empty body — use `UNION ALL … LIMIT 1` when a lookup can miss.
-10. **The template function classifies SQL per call** rather than once at
-    provision, because templates are evaluated at render time. Classification is
-    sub-microsecond for typical statements.
-11. **`backup` is for recovery, not hot-standby.** Restoring is a file copy while
-    Caddy is stopped.
-12. **`PRAGMA optimize` must not be a `sqlite` query.** Use the `optimize`
-    sub-directive. At request rate, `PRAGMA optimize` is a no-op with per-request
-    overhead; as a scheduled task, it's the SQLite-recommended maintenance pattern.
+9. **A view's dependencies are not tracked.** The cache keys on the schemas a
+  statement names; a view over another schema is not seen. Name the schema in
+  the SQL, or set `cache 0` on that handler.
 
 ## Coming from the old syntax
 
 | Old | New |
 |---|---|
-| `sqlite_db <name> <file> { … }` (old global directive) | `sqlite_db <name> <file> { … }` inside the owning site, or `db <name> <file> { … }` in the global `sqlite { }` block |
-| `use <name>` | gone — name the schema in the SQL (`app.notes`, `main.hits`) |
+| `sqlite_db <name> <file> { … }` (old global directive) | `sqlite { database <name> { attach <name> <file> { … } } }` |
+| `cluster <name> { … }` | `database <name> { … }` |
+| `sqlite { cluster <name> … }` on a route | `sqlite { database <name> … }` |
+| `use <name>` | gone — name the schema in the SQL (`app.notes`, `temp.hits`) |
 | `sqlite_response { … }` | `sqlite { … }` |
 | `sqlite_bg { … on_complete { url … } }` | `sqlite { … continue }`; no callback — use `http_get`/`http_post` inside the SQL when the database must call out |
-| `{{ sqlite "<db>" "<sql>" }}` | `{{ sqlite "<sql>" }}` |
-| per-database `cache_ttl` | per-database `cache_ttl` on a `sqlite_db` block, defaulting to the global block |
-| per-database `cache_max` | process-wide `cache_max` only; one LRU, per-schema generations |
+| `{{ sqlite "<sql>" }}` | `{{ sqlite "<database>" "<sql>" }}` |
+| per-database `cache_ttl` | per-database `cache_ttl` on an `attach` block, defaulting to its database |
+| per-database `cache_max` | per-database `cache_max` caps that schema's share of its database's LRU |
 | per-database `batch_size` / `batch_timeout` | unchanged (still per database) |

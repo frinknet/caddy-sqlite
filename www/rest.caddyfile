@@ -43,6 +43,7 @@
 	handle @list_{args[0]} {
 		handle @get {
 			sqlite {
+				database main
 				query  "SELECT id, {args[2]} AS body, created_at
 				        FROM {args[1]} ORDER BY id DESC"
 				output json
@@ -51,6 +52,7 @@
 
 		handle @post {
 			sqlite {
+				database main
 				query  "INSERT INTO {args[1]} ({args[2]})
 				        VALUES (json_extract(:body, '$.{args[2]}'))
 				        RETURNING id, {args[2]} AS body, created_at"
@@ -70,6 +72,7 @@
 		# a 404 carried by the row itself instead of an empty result.
 		handle @get {
 			sqlite {
+				database main
 				query  "SELECT CASE WHEN COUNT(*) = 0
 				                  THEN json_object('error', 'not found')
 				                  ELSE json_object('id', MAX(id),
@@ -86,6 +89,7 @@
 
 		handle @put {
 			sqlite {
+				database main
 				query  "UPDATE {args[1]} SET {args[2]} = json_extract(:body, '$.{args[2]}')
 				        WHERE id = :id
 				        RETURNING id, {args[2]} AS body, created_at"
@@ -97,6 +101,7 @@
 
 		handle @patch {
 			sqlite {
+				database main
 				query  "UPDATE {args[1]}
 				        SET {args[2]} = COALESCE(json_extract(:body, '$.{args[2]}'), {args[2]})
 				        WHERE id = :id
@@ -109,6 +114,7 @@
 
 		handle @delete {
 			sqlite {
+				database main
 				query  "DELETE FROM {args[1]} WHERE id = :id"
 				bind   id {re.{args[0]}.id}
 				output none
