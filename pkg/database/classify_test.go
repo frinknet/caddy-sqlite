@@ -366,3 +366,32 @@ func BenchmarkClassify(b *testing.B) {
 		})
 	}
 }
+
+func TestSchemasFindsDottedPrefixes(t *testing.T) {
+	cases := []struct {
+		sql  string
+		want []string
+	}{
+		{`SELECT id FROM app.notes`, []string{"app"}},
+		{`SELECT n.id, m.name FROM app.notes n JOIN media.assets m ON m.id = n.asset_id`,
+			[]string{"n", "m", "app", "media"}},
+		{`SELECT id FROM app.notes, app.tags`, []string{"app"}},
+		{`INSERT INTO app.notes (body) VALUES (?)`, []string{"app"}},
+		{`UPDATE "media".assets SET name = ? WHERE id = ?`, []string{"media"}},
+		{`INSERT INTO app.notes (body) VALUES ('media.x')`, []string{"app"}},
+		{`DELETE FROM app.notes -- see media.assets`, []string{"app"}},
+		{`SELECT id FROM notes`, nil},
+		{`SELECT 1`, nil},
+	}
+	for _, c := range cases {
+		got := Schemas(c.sql)
+		if len(got) != len(c.want) {
+			t.Fatalf("Schemas(%.60q) = %v, want %v", c.sql, got, c.want)
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Fatalf("Schemas(%.60q) = %v, want %v", c.sql, got, c.want)
+			}
+		}
+	}
+}

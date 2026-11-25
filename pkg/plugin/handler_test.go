@@ -57,7 +57,7 @@ func newTestEngine(t *testing.T, profile database.Profile) *Engine {
 		dbs = append(dbs, &DBConfig{Name: s.name, Path: s.path, ReadOnly: readOnly})
 	}
 
-	cluster, err := database.OpenCluster(context.Background(), attaches, writable, profile)
+	cluster, err := database.OpenCluster(context.Background(), attaches, writable, profile, nil)
 	if err != nil {
 		t.Fatalf("cluster: %v", err)
 	}
@@ -838,7 +838,7 @@ func newBenchEngine(b *testing.B) *Engine {
 
 	profile := database.Profile{BatchSize: 128, BatchTimeout: time.Millisecond, CacheTTL: time.Minute, CacheMax: 64}
 	cluster, err := database.OpenCluster(context.Background(),
-		[]database.Attach{{Schema: "app", Path: path}}, []string{"app"}, profile)
+		[]database.Attach{{Schema: "app", Path: path}}, []string{"app"}, profile, nil)
 	if err != nil {
 		b.Fatal(err)
 	}

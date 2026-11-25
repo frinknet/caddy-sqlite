@@ -125,7 +125,9 @@ func TestParseGlobalRejections(t *testing.T) {
 		name string
 		body string
 	}{
-		{"no db", `sqlite { batch_size 8 }`},
+		{"unknown db option", `sqlite { db app /tmp/a.db { nope 1 } }`},
+		{"db batch_size out of range", `sqlite { db app /tmp/a.db { batch_size 0 } }`},
+		{"db cache_timeout bad", `sqlite { db app /tmp/a.db { timeout nonsense } }`},
 		{"unknown engine option", `sqlite {
 	nope 1
 	db app /tmp/a.db

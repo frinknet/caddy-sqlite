@@ -27,7 +27,7 @@ func openTestCluster(t *testing.T, profile Profile) (*Cluster, string, string) {
 	c, err := OpenCluster(context.Background(),
 		[]Attach{{Schema: "app", Path: appPath}, {Schema: "media", Path: mediaPath}},
 		[]string{"app", "media"},
-		profile)
+		profile, nil)
 	if err != nil {
 		t.Fatalf("cluster: %v", err)
 	}
@@ -118,36 +118,87 @@ func TestClusterScratchWritesStayInMemory(t *testing.T) {
 	}
 }
 
-func TestClusterWriteInvalidatesEveryCachedRead(t *testing.T) {
+func TestClusterWriteInvalidatesCachedReadsOfItsSchema(t *testing.T) {
 	c, _, _ := openTestCluster(t, Profile{BatchSize: 8, BatchTimeout: 5 * time.Millisecond, CacheTTL: time.Minute, CacheMax: 16})
 	ctx := context.Background()
 
 	if _, err := c.WriteStmt(ctx, "app", `INSERT INTO app.notes (body) VALUES ('a')`, nil, false); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	first, err := c.QueryCached(ctx, `SELECT COUNT(*) AS n FROM app.notes`, nil)
-	if err != nil {
-		t.Fatalf("read: %v", err)
+	if _, err := c.WriteStmt(ctx, "media", `INSERT INTO media.assets (name) VALUES ('logo')`, nil, false); err != nil {
+		t.Fatalf("seed media: %v", err)
 	}
-	if first[0]["n"] != int64(1) {
-		t.Fatalf("n = %v, want 1", first[0]["n"])
+	if _, err := c.QueryCached(ctx, `SELECT COUNT(*) AS n FROM app.notes`, nil); err != nil {
+		t.Fatalf("warm app: %v", err)
+	}
+	if _, err := c.QueryCached(ctx, `SELECT COUNT(*) AS n FROM media.assets`, nil); err != nil {
+		t.Fatalf("warm media: %v", err)
+	}
+	appGen, mediaGen := c.GenFor("app"), c.GenFor("media")
+
+	// A write to app moves app's counter and leaves media's alone.
+	if _, err := c.WriteStmt(ctx, "app", `INSERT INTO app.notes (body) VALUES ('b')`, nil, false); err != nil {
+		t.Fatalf("write app: %v", err)
+	}
+	if got := c.GenFor("app"); got != appGen+1 {
+		t.Fatalf("app generation = %d, want %d", got, appGen+1)
+	}
+	if got := c.GenFor("media"); got != mediaGen {
+		t.Fatalf("media generation = %d, want %d: a write to app must not touch media", got, mediaGen)
 	}
 
-	// A write to a *different* schema must still invalidate this cached read,
-	// because the cache and the counter are cluster-wide.
-	if _, err := c.WriteStmt(ctx, "media", `INSERT INTO media.assets (name) VALUES ('m')`, nil, false); err != nil {
-		t.Fatalf("write media: %v", err)
+	// The cached app read is invalidated...
+	rows, err := c.QueryCached(ctx, `SELECT COUNT(*) AS n FROM app.notes`, nil)
+	if err != nil {
+		t.Fatalf("read app: %v", err)
 	}
-	if got := c.Gen(); got != 2 {
-		t.Fatalf("generation = %d, want 2", got)
+	if rows[0]["n"] != int64(2) {
+		t.Fatalf("n = %v, want 2", rows[0]["n"])
+	}
+	// ...while the media read stays cached with the same count it saw before.
+	rows, err = c.QueryCached(ctx, `SELECT COUNT(*) AS n FROM media.assets`, nil)
+	if err != nil {
+		t.Fatalf("read media: %v", err)
+	}
+	if rows[0]["n"] != int64(1) {
+		t.Fatalf("n = %v, want 1", rows[0]["n"])
+	}
+}
+
+func TestClusterCrossSchemaReadInvalidatedByEitherSchema(t *testing.T) {
+	c, _, _ := openTestCluster(t, Profile{BatchSize: 8, BatchTimeout: 5 * time.Millisecond, CacheTTL: time.Minute, CacheMax: 16})
+	ctx := context.Background()
+	join := `SELECT COUNT(*) AS n FROM app.notes n JOIN media.assets a ON a.id = n.asset_id`
+
+	if _, err := c.WriteStmt(ctx, "media", `INSERT INTO media.assets (name) VALUES ('logo')`, nil, false); err != nil {
+		t.Fatalf("seed media: %v", err)
+	}
+	if _, err := c.WriteStmt(ctx, "app", `INSERT INTO app.notes (body, asset_id) VALUES ('a', 1)`, nil, false); err != nil {
+		t.Fatalf("seed app: %v", err)
 	}
 
-	second, err := c.QueryCached(ctx, `SELECT COUNT(*) AS n FROM app.notes`, nil)
-	if err != nil {
-		t.Fatalf("read after write: %v", err)
+	// A join naming both schemas is keyed by both counters, so a write to
+	// either side must invalidate it.
+	for _, schema := range []string{"app", "media"} {
+		rows, err := c.QueryCached(ctx, join, nil)
+		if err != nil {
+			t.Fatalf("join: %v", err)
+		}
+		if rows[0]["n"] != int64(1) {
+			t.Fatalf("n = %v, want 1", rows[0]["n"])
+		}
+		before := c.GenFor(schema)
+		if _, err := c.WriteStmt(ctx, schema, "PRAGMA user_version", nil, false); err != nil {
+			t.Fatalf("touch %s: %v", schema, err)
+		}
+		if got := c.GenFor(schema); got != before+1 {
+			t.Fatalf("%s generation = %d, want %d", schema, got, before+1)
+		}
 	}
-	if second[0]["n"] != int64(1) {
-		t.Fatalf("n = %v, want 1", second[0]["n"])
+
+	// Both counters moved, so the cached join does not survive.
+	if c.GenFor("app") == 0 || c.GenFor("media") == 0 {
+		t.Fatal("both schemas must have a generation counter")
 	}
 }
 
@@ -196,7 +247,7 @@ func TestClusterReadOnlyAttachmentRejectsWrites(t *testing.T) {
 	c, err := OpenCluster(context.Background(),
 		[]Attach{{Schema: "media", Path: mediaPath, ReadOnly: true}},
 		nil,
-		Profile{})
+		Profile{}, nil)
 	if err != nil {
 		t.Fatalf("cluster: %v", err)
 	}
@@ -301,7 +352,7 @@ func BenchmarkClusterWriteParallel(b *testing.B) {
 	attaches, main := benchAttachFiles(b, 3)
 	cluster, err := OpenCluster(context.Background(), attaches,
 		[]string{"db0", "db1", "db2"},
-		Profile{BatchSize: 128, BatchTimeout: time.Millisecond})
+		Profile{BatchSize: 128, BatchTimeout: time.Millisecond}, nil)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -323,7 +374,7 @@ func BenchmarkClusterQueryCachedHit(b *testing.B) {
 	attaches, _ := benchAttachFiles(b, 3)
 	cluster, err := OpenCluster(context.Background(), attaches,
 		[]string{"db0", "db1", "db2"},
-		Profile{CacheTTL: time.Minute, CacheMax: 64})
+		Profile{CacheTTL: time.Minute, CacheMax: 64}, nil)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -339,5 +390,59 @@ func BenchmarkClusterQueryCachedHit(b *testing.B) {
 		if _, err := cluster.QueryCached(ctx, `SELECT id, label FROM db0.items`, nil); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestClusterPerSchemaProfileMergesForJoins(t *testing.T) {
+	dir := t.TempDir()
+	appPath := filepath.Join(dir, "app.db")
+	mediaPath := filepath.Join(dir, "media.db")
+	openFile(t, appPath).Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY)`)
+	openFile(t, mediaPath).Exec(`CREATE TABLE assets (id INTEGER PRIMARY KEY)`)
+
+	c, err := OpenCluster(context.Background(),
+		[]Attach{{Schema: "app", Path: appPath}, {Schema: "media", Path: mediaPath}},
+		[]string{"app", "media"},
+		Profile{BatchSize: 8, BatchTimeout: 5 * time.Millisecond, CacheTTL: 10 * time.Second, Timeout: time.Second},
+		map[string]Profile{
+			"app":   {CacheTTL: 30 * time.Second, Timeout: 2 * time.Second},
+			"media": {CacheTTL: 2 * time.Second, Timeout: 50 * time.Millisecond},
+		})
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+	t.Cleanup(func() { c.Close() })
+
+	if got := c.profileFor(c.schemasOf(`SELECT id FROM app.notes`), "").CacheTTL; got != 30*time.Second {
+		t.Fatalf("app cache_ttl = %s, want 30s", got)
+	}
+	if got := c.profileFor(c.schemasOf(`SELECT id FROM media.assets`), "").CacheTTL; got != 2*time.Second {
+		t.Fatalf("media cache_ttl = %s, want 2s", got)
+	}
+	if got := c.profileFor(c.schemasOf(`SELECT id FROM app.notes`), "").Timeout; got != 2*time.Second {
+		t.Fatalf("app timeout = %s, want 2s", got)
+	}
+
+	// A join is bounded by the shortest TTL and the most generous timeout.
+	join := c.profileFor(c.schemasOf(`SELECT a.id FROM app.notes a JOIN media.assets m ON m.id = a.id`), "")
+	if join.CacheTTL != 2*time.Second {
+		t.Fatalf("join cache_ttl = %s, want 2s (minimum)", join.CacheTTL)
+	}
+	if join.Timeout != 2*time.Second {
+		t.Fatalf("join timeout = %s, want 2s (maximum)", join.Timeout)
+	}
+
+	// A schema the statement names but the cluster does not carry is ignored,
+	// so an alias never widens the policy.
+	alias := c.profileFor(c.schemasOf(`SELECT n.id FROM app.notes n`), "")
+	if alias.CacheTTL != 30*time.Second {
+		t.Fatalf("alias cache_ttl = %s, want the app value", alias.CacheTTL)
+	}
+}
+
+func TestClusterUnqualifiedStatementUsesEngineTimeout(t *testing.T) {
+	c, _, _ := openTestCluster(t, Profile{Timeout: 250 * time.Millisecond})
+	if got := c.profileFor(c.schemasOf(`SELECT 1`), "").Timeout; got != 250*time.Millisecond {
+		t.Fatalf("timeout = %s, want the engine default", got)
 	}
 }

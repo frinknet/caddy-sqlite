@@ -87,8 +87,8 @@ func TestTemplateQueryWriteInvalidatesCache(t *testing.T) {
 	if rows, ok := out.([]map[string]any); !ok || len(rows) != 0 {
 		t.Fatalf("non-RETURNING write returned %#v, want an empty slice", out)
 	}
-	if got := engine.Cluster().Gen(); got == 0 {
-		t.Fatal("a template write must bump the generation counter")
+	if got := engine.Cluster().GenFor("app"); got == 0 {
+		t.Fatal("a template write must bump the generation counter of the schema it wrote")
 	}
 
 	after, err := m.query(`SELECT COUNT(*) AS n FROM app.notes`)

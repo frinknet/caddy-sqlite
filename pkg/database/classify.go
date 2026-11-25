@@ -208,6 +208,46 @@ func WriteTarget(sqlText string) (string, error) {
 	return "", nil
 }
 
+var qualifiedNameRe = regexp.MustCompile("(?i)([A-Za-z_][A-Za-z0-9_]*|\"[^\"]*\"|`[^`]*`|\\[[^\\]]*\\])\\.")
+
+// Schemas reports the distinct `x.` prefixes a statement contains, in the order
+// they first appear. It is a token scan over comment- and literal-stripped SQL,
+// so a name that appears only inside a string or a comment is not reported.
+//
+// The scan cannot tell a schema from a table alias (`n.id`) or from any other
+// dotted name, so callers must intersect the result with the schemas they
+// actually carry. A reference the scan misses (a view's dependencies, for
+// example) only costs cache precision, never correctness.
+func Schemas(sqlText string) []string {
+	// Literals are swapped for a bare quote rather than blanked, so `"media"`
+	// stays a quoted identifier while a string body goes away.
+	s := literalsToQuotes(stripComments(sqlText))
+	seen := map[string]bool{}
+	out := []string{}
+	for _, m := range qualifiedNameRe.FindAllStringSubmatch(s, -1) {
+		name := unquoteIdentifier(m[1])
+		if !identifierRe.MatchString(name) {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if seen[lower] {
+			continue
+		}
+		seen[lower] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+var literalBodyRe = regexp.MustCompile("'(?:[^']|'')*'")
+
+// literalsToQuotes replaces every single-quoted string body with an empty pair
+// of quotes. Double-quoted spans, which SQLite resolves as identifiers, are left
+// alone so a quoted schema name still reads as one.
+func literalsToQuotes(s string) string {
+	return literalBodyRe.ReplaceAllString(s, "''")
+}
+
 // schemaOf splits "schema.table" and unquotes a quoted identifier. A prefix that
 // is not an identifier is not a schema: declared names are identifiers, so
 // anything else is malformed SQL and is reported as an unqualified write.

@@ -32,6 +32,9 @@ const (
 
 // DBConfig is one declared database. Its name is the schema every query uses to
 // address it, and its path is the file attached under that schema.
+//
+// The tuning knobs are per database. A nil pointer means "inherit the global
+// default"; the pointer fields are set only when the block names them.
 type DBConfig struct {
 	Name       string
 	Path       string
@@ -39,16 +42,55 @@ type DBConfig struct {
 	ReadOnly   bool
 	Optimize   time.Duration
 	Backup     *database.BackupConfig
+
+	BatchSize    *int
+	BatchTimeout *time.Duration
+	CacheTTL     *time.Duration
+	CacheMax     *int
+	Timeout      *time.Duration
 }
 
-// EngineConfig holds the process-wide knobs: one read pool, one cache, one
-// write-batching policy.
+// EngineConfig holds the process-wide defaults that every declared database
+// inherits for the knobs it does not set. The pool and the cache themselves are
+// always process-wide; their per-database policy lives in DBConfig.
 type EngineConfig struct {
 	BatchSize    int
 	BatchTimeout time.Duration
 	CacheTTL     time.Duration
 	CacheMax     int
 	Timeout      time.Duration
+}
+
+// profile resolves a database's effective profile by applying its overrides on
+// top of the engine defaults.
+func (c EngineConfig) profile(db *DBConfig) database.Profile {
+	p := database.Profile{
+		BatchSize:    c.BatchSize,
+		BatchTimeout: c.BatchTimeout,
+		CacheTTL:     c.CacheTTL,
+		CacheMax:     c.CacheMax,
+		Timeout:      c.Timeout,
+	}
+	if db == nil {
+		return p
+	}
+	p.ReadOnly = db.ReadOnly
+	if db.BatchSize != nil {
+		p.BatchSize = *db.BatchSize
+	}
+	if db.BatchTimeout != nil {
+		p.BatchTimeout = *db.BatchTimeout
+	}
+	if db.CacheTTL != nil {
+		p.CacheTTL = *db.CacheTTL
+	}
+	if db.CacheMax != nil {
+		p.CacheMax = *db.CacheMax
+	}
+	if db.Timeout != nil {
+		p.Timeout = *db.Timeout
+	}
+	return p
 }
 
 type pendingConfig struct {
@@ -136,24 +178,8 @@ func ParseGlobalOption(d *caddyfile.Dispenser, _ any) (any, error) {
 		}
 	}
 
-	if len(p.dbs) == 0 {
-		return nil, d.Err("sqlite: at least one `db <name> <file>` is required")
-	}
-
-	seenName := map[string]bool{}
-	seenPath := map[string]string{}
-	for _, cfg := range p.dbs {
-		if seenName[cfg.Name] {
-			return nil, d.Errf("sqlite: db %q declared twice", cfg.Name)
-		}
-		seenName[cfg.Name] = true
-		if cfg.Name == database.ScratchSchema {
-			continue
-		}
-		if other, ok := seenPath[cfg.Path]; ok {
-			return nil, d.Errf("sqlite: db %q and %q both point to %q", cfg.Name, other, cfg.Path)
-		}
-		seenPath[cfg.Path] = cfg.Name
+	if _, err := mergeDBs(p.dbs); err != nil {
+		return nil, d.Err(err.Error())
 	}
 
 	pendingMu.Lock()
@@ -218,6 +244,51 @@ func parseDBBlock(d *caddyfile.Dispenser) (*DBConfig, error) {
 				return nil, d.Errf("optimize: %v", err)
 			}
 			cfg.Optimize = dur
+		case "batch_size":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			v, err := strconv.Atoi(d.Val())
+			if err != nil || v < 1 || v > 4096 {
+				return nil, d.Errf("db %q: batch_size must be 1..4096", name)
+			}
+			cfg.BatchSize = &v
+		case "batch_timeout":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil || dur <= 0 || dur > time.Second {
+				return nil, d.Errf("db %q: batch_timeout must be >0 and <=1s", name)
+			}
+			cfg.BatchTimeout = &dur
+		case "cache_ttl":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil || dur < 0 {
+				return nil, d.Errf("db %q: cache_ttl: %v", name, err)
+			}
+			cfg.CacheTTL = &dur
+		case "cache_max":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			v, err := strconv.Atoi(d.Val())
+			if err != nil || v < 0 {
+				return nil, d.Errf("db %q: cache_max: %v", name, err)
+			}
+			cfg.CacheMax = &v
+		case "timeout":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil || dur < 0 {
+				return nil, d.Errf("db %q: timeout: %v", name, err)
+			}
+			cfg.Timeout = &dur
 		case "backup":
 			b := &database.BackupConfig{Name: name}
 			for nn := d.Nesting(); d.NextBlock(nn); {
@@ -268,6 +339,32 @@ func parseDBBlock(d *caddyfile.Dispenser) (*DBConfig, error) {
 	return cfg, nil
 }
 
+// mergeDBs folds every declared database into one list, rejecting a name or a
+// file declared twice. The global block and the site-level `sqlite_db`
+// directive both contribute; the merge is where two sites that disagree about
+// one file become a startup error instead of a silent last-wins.
+func mergeDBs(groups ...[]*DBConfig) ([]*DBConfig, error) {
+	var out []*DBConfig
+	seenName := map[string]bool{}
+	seenPath := map[string]string{}
+	for _, g := range groups {
+		for _, cfg := range g {
+			if seenName[cfg.Name] {
+				return nil, fmt.Errorf("sqlite: db %q declared twice", cfg.Name)
+			}
+			seenName[cfg.Name] = true
+			if cfg.Name != database.ScratchSchema {
+				if other, ok := seenPath[cfg.Path]; ok {
+					return nil, fmt.Errorf("sqlite: db %q and %q both point to %q", cfg.Name, other, cfg.Path)
+				}
+				seenPath[cfg.Path] = cfg.Name
+			}
+			out = append(out, cfg)
+		}
+	}
+	return out, nil
+}
+
 func joinArgs(args []string) string {
 	out := ""
 	for i, a := range args {
@@ -311,10 +408,25 @@ func (m *Engine) Provision(ctx caddy.Context) error {
 	pendingMu.Unlock()
 
 	if p == nil {
-		return fmt.Errorf("sqlite: no `sqlite { db ... }` block was configured")
+		// A config whose databases are all declared with site-level
+		// `sqlite_db` blocks still needs an app; it just has no defaults.
+		p = &pendingConfig{engine: EngineConfig{
+			BatchSize:    defaultBatchSize,
+			BatchTimeout: defaultBatchTimeout,
+			CacheTTL:     defaultCacheTTL,
+			CacheMax:     defaultCacheMax,
+		}}
 	}
 	m.engine = p.engine
-	m.dbs = p.dbs
+
+	dbs, err := mergeDBs(p.dbs, takeSiteDBs())
+	if err != nil {
+		return err
+	}
+	if len(dbs) == 0 {
+		return fmt.Errorf("sqlite: no database declared: use `sqlite_db <name> <file>` in a site or `db` in the global block")
+	}
+	m.dbs = dbs
 
 	var (
 		attaches []database.Attach
@@ -349,14 +461,15 @@ func (m *Engine) Provision(ctx caddy.Context) error {
 		}
 	}
 
-	profile := database.Profile{
-		BatchSize:    m.engine.BatchSize,
-		BatchTimeout: m.engine.BatchTimeout,
-		CacheTTL:     m.engine.CacheTTL,
-		CacheMax:     m.engine.CacheMax,
-		Timeout:      m.engine.Timeout,
+	perDB := make(map[string]database.Profile, len(m.dbs))
+	for _, cfg := range m.dbs {
+		if cfg.Name == database.ScratchSchema {
+			continue
+		}
+		perDB[cfg.Name] = m.engine.profile(cfg)
 	}
-	cluster, err := database.OpenCluster(ctx, attaches, writable, profile)
+	profile := m.engine.profile(nil)
+	cluster, err := database.OpenCluster(ctx, attaches, writable, profile, perDB)
 	if err != nil {
 		m.cleanup()
 		return err

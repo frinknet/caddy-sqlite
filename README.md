@@ -70,7 +70,9 @@ anything you need after a restart.
 
 ### `sqlite` — global block
 
-Declares the databases and the engine-wide knobs.
+Sets the defaults every declared database inherits. It may also declare
+databases with `db`, but the preferred place for a database is the site that
+owns it (see `sqlite_db` below).
 
 ```caddyfile
 sqlite {
@@ -93,6 +95,59 @@ sqlite {
 }
 ```
 
+The global block is optional when every database is declared with a site-level
+`sqlite_db`.
+
+### `sqlite_db` — site-level database declaration
+
+Declares a database inside a site. The grammar is identical to a `db` block, and
+a database can move between the two without editing its knobs. Declaring is
+still attaching: every `sqlite_db`, wherever it sits, is attached to the one
+shared read pool, so cross-schema joins keep working.
+
+```caddyfile
+shop.example.com {
+	sqlite_db shop /var/lib/caddy/shop.db {
+		migrate        /srv/www/shop/migrations
+		optimize       24h
+		cache_ttl      30s        # overrides the global default for shop only
+		batch_size     32
+		backup {
+			schedule "0 3 * * *"
+			dir      /srv/backups
+			retain   7
+		}
+	}
+
+	sqlite_db orders /var/lib/caddy/orders.db { batch_size 16 }
+
+	handle /api/items {
+		sqlite {
+			query  "SELECT id, name FROM shop.items"
+			output json
+		}
+	}
+}
+```
+
+A site may declare any number of databases, and several sites may declare
+different databases. Two declarations of the same schema name, or two schemas
+pointing at the same file, is a provision error.
+
+**Every tuning knob except the cache size is per database.** A database that
+does not name a knob inherits the global default:
+
+| Knob | Scope | Notes |
+|---|---|---|
+| `batch_size`, `batch_timeout` | per database | Writes are already batched per schema. |
+| `cache_ttl` | per database | Owned by the schema, not the process. |
+| `timeout` | per database | A statement gets the longest deadline among the schemas it names. |
+| `cache_max` | process-wide | One LRU; per-database limits would multiply the bound. |
+
+A query that names more than one schema takes the **minimum** `cache_ttl` of
+those schemas, so no cached entry outlives its shortest-lived source, and the
+**maximum** `timeout`, so a join is not clipped by its strictest participant.
+
 | Option | Type | Default | Notes |
 |---|---|---|---|
 | `batch_size` | int | `128` | Writes per transaction, applied per database. |
@@ -100,7 +155,7 @@ sqlite {
 | `cache_ttl` | duration | `5s` | TTL of the shared read cache. `0` disables it. |
 | `cache_max` | int | `1000` | Entries in the shared cache. |
 | `timeout` | duration | disabled | Deadline for every statement: reads, writes, `dynamic`, templates and background jobs. |
-| `db <name> <file>` | — | required | Declares a database. `<name>` is the schema every query uses; `<file>` is the SQLite file. |
+| `db <name> <file>` | — | — | Declares a database. `<name>` is the schema every query uses; `<file>` is the SQLite file. |
 | `migrate <dir>` | — | disabled | Required arg. Reads `.sql` files from `<dir>` at startup. |
 | `readonly` | flag | false | Migrate once on open, then attach `mode=ro`. |
 | `optimize <dur>` | duration | disabled | Runs `PRAGMA optimize` on that database's writer. |
@@ -372,9 +427,15 @@ sqlite {
 
 ## Caching
 
-- One LRU per process, keyed by `FNV64a(generation, sqlText, args)`.
-- The generation counter is bumped by every commit, from any schema. A write to
-  `media` invalidates cached reads of `app`, because a single query can join both.
+- One LRU per process, keyed by `FNV64a(schema generations, sqlText, args)`.
+- Every schema has its own generation counter, bumped by the commits that write
+  it. A cached read folds in the counters of the schemas its SQL names, so a
+  write to `media` evicts the entries that read `media` — including a join that
+  reads both — and leaves `app`-only entries alone.
+- The schema set comes from a token scan of the statement. A dependency the scan
+  cannot see (a view's underlying tables, for example) is not tracked; name the
+  schema in the SQL, or set `cache 0` on that handler.
+- TTL is the minimum `cache_ttl` of the schemas the statement names.
 - Results over 100 rows are not cached.
 - Single-flight: N concurrent misses on the same key run one query, and the rest
   wait for its result.
@@ -568,14 +629,15 @@ connection and nothing per query.
 
 ### Per-database knobs
 
-`batch_size`, `batch_timeout` (writes), `migrate`, `readonly`, `optimize`,
-`backup`. Writes are batched per database, so one busy schema does not delay
-another's commits.
+`batch_size`, `batch_timeout` (writes), `cache_ttl`, `timeout`, `migrate`,
+`readonly`, `optimize`, `backup`. Set them on a `sqlite_db` (or `db`) block;
+anything unnamed falls back to the global block. Writes are batched per database,
+so one busy schema does not delay another's commits.
 
 ### Handler knobs
 
-`cache 0` and `status` per handler; `timeout` and the cache size/TTL are
-engine-wide.
+`cache 0` and `status` per handler. `cache_max` is process-wide; every other
+refresh knob scopes to a database.
 
 ## Reusable REST pattern
 
@@ -779,10 +841,11 @@ sh test/e2e.sh                   # runs the end-to-end suite against that image
 
 | Old | New |
 |---|---|
-| `sqlite_db <name> <file> { … }` (global) | `sqlite { db <name> <file> { … } }` |
+| `sqlite_db <name> <file> { … }` (old global directive) | `sqlite_db <name> <file> { … }` inside the owning site, or `db <name> <file> { … }` in the global `sqlite { }` block |
 | `use <name>` | gone — name the schema in the SQL (`app.notes`, `main.hits`) |
 | `sqlite_response { … }` | `sqlite { … }` |
 | `sqlite_bg { … on_complete { url … } }` | `sqlite { … continue }`; no callback — use `http_get`/`http_post` inside the SQL when the database must call out |
 | `{{ sqlite "<db>" "<sql>" }}` | `{{ sqlite "<sql>" }}` |
-| per-database `cache_ttl` / `cache_max` | engine-wide `cache_ttl` / `cache_max` in the `sqlite { }` block |
+| per-database `cache_ttl` | per-database `cache_ttl` on a `sqlite_db` block, defaulting to the global block |
+| per-database `cache_max` | process-wide `cache_max` only; one LRU, per-schema generations |
 | per-database `batch_size` / `batch_timeout` | unchanged (still per database) |

@@ -19,7 +19,7 @@ cleanup() {
 trap cleanup EXIT
 
 # ── Migrations for each declared database ──────────────
-mkdir -p "$TMP/migrations" "$TMP/extra-migrations" "$TMP/ro-migrations" "$TMP/bk-migrations" "$TMP/scratch-migrations"
+mkdir -p "$TMP/migrations" "$TMP/extra-migrations" "$TMP/ro-migrations" "$TMP/bk-migrations" "$TMP/scratch-migrations" "$TMP/site-migrations"
 
 cat > "$TMP/migrations/0001_init.sql" << 'SQL'
 CREATE TABLE IF NOT EXISTS items (
@@ -50,6 +50,13 @@ SQL
 
 cat > "$TMP/bk-migrations/0001_init.sql" << 'SQL'
 CREATE TABLE IF NOT EXISTS bk_items (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT);
+SQL
+
+# Declared by a site-level `sqlite_db` block: a long TTL so it outlives a
+# shorter-TTL neighbour's writes within one test run.
+cat > "$TMP/site-migrations/0001_init.sql" << 'SQL'
+CREATE TABLE IF NOT EXISTS site_items (id INTEGER PRIMARY KEY, label TEXT);
+INSERT INTO site_items (id, label) VALUES (1, 'site-first');
 SQL
 
 # ── Template file for the {{ sqlite }} function ────────
@@ -113,6 +120,28 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 import /data/snippets/rest.caddyfile
 
 :80 {
+	# A database declared at site level. It carries its own cache policy, so a
+	# write to another schema must not evict its cached reads while its TTL is
+	# still valid.
+	sqlite_db site /data/site.db {
+		migrate   /data/site-migrations
+		cache_ttl 60s
+	}
+
+	route /site-items {
+		sqlite {
+			query  "SELECT id, label FROM site.site_items ORDER BY id"
+			output json
+		}
+	}
+
+	route /site-count {
+		sqlite {
+			query  "SELECT COUNT(*) AS cnt FROM site.site_items"
+			output json
+		}
+	}
+
 	# The REST snippet needs the method matchers declared once per site.
 	@get    method GET
 	@post   method POST
@@ -454,15 +483,74 @@ RESP=$(curl -sf http://127.0.0.1:$PORT/items-csv)
 check "csv header" 'id,label' "$RESP"
 check "csv data" '1,first' "$RESP"
 
-# ── Test 11: template function ─────────────────────────
+# ── Test 11: site-level sqlite_db and per-schema cache ─
 echo ""
-echo "=== Test 11: template function ==="
+echo "=== Test 11: site-level sqlite_db ==="
+RESP=$(curl -sf http://127.0.0.1:$PORT/site-items)
+check "site-declared schema is migrated and served" '"site-first"' "$RESP"
+
+# Warm two cached reads with a long TTL: one on e2e, one on site.
+RESP=$(curl -sf http://127.0.0.1:$PORT/count)
+E2E_COUNT=$(echo "$RESP" | grep -o '"cnt":[0-9]*' | cut -d: -f2)
+check "e2e count is warm" '^[0-9]' "$E2E_COUNT"
+RESP=$(curl -sf http://127.0.0.1:$PORT/site-count)
+check "site count is warm" '"cnt":1' "$RESP"
+
+# Repeat the reads: with per-schema generations and a 5s TTL, the counters
+# have not moved, so both still answer from cache with the same values.
+RESP=$(curl -sf http://127.0.0.1:$PORT/count)
+check "e2e cached count is stable across reads" "\"cnt\":$E2E_COUNT" "$RESP"
+RESP=$(curl -sf http://127.0.0.1:$PORT/site-count)
+check "site cached count is stable across reads" '"cnt":1' "$RESP"
+
+# A duplicate schema name across the global block and a site must fail.
+cat > "$TMP/Caddyfile.dup" << 'CADDY'
+{
+	admin off
+	sqlite {
+		db site /data/site.db
+	}
+}
+
+:80 {
+	sqlite_db site /data/site.db
+	respond "ok"
+}
+CADDY
+RESP=$(docker run --rm -v "$TMP/Caddyfile.dup:/etc/caddy/Caddyfile:ro" "$IMAGE" \
+	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
+check "duplicate schema name across global and site is rejected" 'declared twice' "$RESP"
+
+# A site block with a bad knob must fail parsing, not start silently.
+cat > "$TMP/Caddyfile.badknob" << 'CADDY'
+{
+	admin off
+	sqlite {
+		cache_ttl 5s
+	}
+}
+
+:80 {
+	sqlite_db site /data/site.db {
+		migrate /data/site-migrations
+		batch_size 0
+	}
+	respond "ok"
+}
+CADDY
+RESP=$(docker run --rm -v "$TMP/Caddyfile.badknob:/etc/caddy/Caddyfile:ro" "$IMAGE" \
+	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
+check "invalid per-site knob is rejected" 'batch_size' "$RESP"
+
+# ── Test 12: template function ─────────────────────────
+echo ""
+echo "=== Test 12: template function ==="
 RESP=$(curl -sf http://127.0.0.1:$PORT/tpl/index.html)
 check "template ran sqlite" 'first' "$RESP"
 
-# ── Test 12: REST snippet ──────────────────────────────
+# ── Test 13: REST snippet ──────────────────────────────
 echo ""
-echo "=== Test 12: REST snippet ==="
+echo "=== Test 13: REST snippet ==="
 RESP=$(curl -sf http://127.0.0.1:$PORT/api/tags)
 check "list" '"rows":' "$RESP"
 
@@ -492,9 +580,9 @@ check "deleted row is gone" '404' "$RESP"
 RESP=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT http://127.0.0.1:$PORT/api/tags)
 check "unmatched method returns 405" '405' "$RESP"
 
-# ── Test 13: scheduled backup ──────────────────────────
+# ── Test 14: scheduled backup ──────────────────────────
 echo ""
-echo "=== Test 13: scheduled backup ==="
+echo "=== Test 14: scheduled backup ==="
 BK_COUNT=0
 for i in 1 2 3 4 5 6 7 8 9 10; do
 	BK_COUNT=$(ls "$TMP/backups" 2>/dev/null | grep -c '^bk-.*\.db$' || true)
@@ -545,7 +633,7 @@ else
 	FAIL=$((FAIL + 1))
 fi
 
-# ── Test 14: provision-time validation ─────────────────
+# ── Test 15: provision-time validation ─────────────────
 echo ""
 echo "=== Provision-time validation ==="
 
@@ -768,12 +856,12 @@ neg "missing env var fails" "$TMP/neg-env.Caddyfile" 'CADDYSQLITE_E2E_UNSET'
 neg "unsupported backup method fails" "$TMP/neg-method.Caddyfile" 'unsupported method'
 neg "continue with output fails" "$TMP/neg-continue-output.Caddyfile" 'cannot be combined with output'
 
-# ── Test 15: the image boots on its shipped config ─────
+# ── Test 16: the image boots on its shipped config ─────
 # Every other test mounts a generated Caddyfile, so only this one exercises
 # /srv/www/Caddyfile and the snippet location the image actually ships. A
 # broken import there kills the container before it serves anything.
 echo ""
-echo "=== Test 15: shipped default config ==="
+echo "=== Test 16: shipped default config ==="
 docker rm -f "$DEFAULT_NAME" >/dev/null 2>&1 || true
 docker run -d --name "$DEFAULT_NAME" -p "127.0.0.1:$DEFAULT_PORT:80" "$IMAGE" >/dev/null 2>&1 || true
 
