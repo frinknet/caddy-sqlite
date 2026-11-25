@@ -48,7 +48,7 @@ func TestParseGlobalDefaults(t *testing.T) {
 	}
 	decls := takeClusters()
 	if len(decls) != 1 || len(decls[0].dbs) != 1 {
-		t.Fatalf("clusters = %+v", decls)
+		t.Fatalf("databases = %+v", decls)
 	}
 	attach := decls[0].dbs[0]
 	if attach.Name != "app" || attach.Path != "/var/lib/caddy/app.db" {
@@ -108,7 +108,7 @@ func TestParseGlobalDBOptions(t *testing.T) {
 	}
 	decls := takeClusters()
 	if len(decls) != 1 || len(decls[0].dbs) != 2 {
-		t.Fatalf("clusters = %+v", decls)
+		t.Fatalf("databases = %+v", decls)
 	}
 	dbs := decls[0].dbs
 	app := dbs[0]
@@ -140,58 +140,104 @@ func TestParseGlobalRejections(t *testing.T) {
 		name string
 		body string
 	}{
-		{"unknown db option", `sqlite { cluster main { attach app /tmp/a.db { nope 1 } } }`},
-		{"db batch_size out of range", `sqlite { cluster main { attach app /tmp/a.db { batch_size 0 } } }`},
-		{"db cache_timeout bad", `sqlite { cluster main { attach app /tmp/a.db { timeout nonsense } } }`},
+		{"unknown attach option", `sqlite {
+	database main {
+		attach app /tmp/a.db {
+			nope 1
+		}
+	}
+}`},
+		{"attach batch_size out of range", `sqlite {
+	database main {
+		attach app /tmp/a.db {
+			batch_size 0
+		}
+	}
+}`},
+		{"attach timeout bad", `sqlite {
+	database main {
+		attach app /tmp/a.db {
+			timeout nonsense
+		}
+	}
+}`},
 		{"unknown engine option", `sqlite {
 	nope 1
-	db app /tmp/a.db
-}`},
-		{"unknown db option", `sqlite {
-	db app /tmp/a.db {
-		nope 1
+	database main {
+		attach app /tmp/a.db
 	}
 }`},
 		{"duplicate name", `sqlite {
-	db app /tmp/a.db
-	db app /tmp/b.db
+	database main {
+		attach app /tmp/a.db
+		attach app /tmp/b.db
+	}
 }`},
 		{"duplicate path", `sqlite {
-	db app  /tmp/a.db
-	db app2 /tmp/a.db
+	database main {
+		attach app  /tmp/a.db
+		attach app2 /tmp/a.db
+	}
 }`},
-		{"bad name", `sqlite { cluster main { attach 9bad /tmp/a.db } }`},
-		{"reserved name", `sqlite { cluster main { attach main /tmp/a.db } }`},
-		{"reserved temp", `sqlite { cluster main { attach temp /tmp/a.db } }`},
+		{"bad name", `sqlite {
+	database main {
+		attach 9bad /tmp/a.db
+	}
+}`},
+		{"reserved main", `sqlite {
+	database main {
+		attach main /tmp/a.db
+	}
+}`},
+		{"reserved underscore", `sqlite {
+	database main {
+		attach _ /tmp/a.db
+	}
+}`},
+		{"reserved temp", `sqlite {
+	database main {
+		attach temp /tmp/a.db
+	}
+}`},
 		{"bad batch size", `sqlite {
 	batch_size 0
-	db app /tmp/a.db
+	database main {
+		attach app /tmp/a.db
+	}
 }`},
 		{"bad batch timeout", `sqlite {
 	batch_timeout 5s
-	db app /tmp/a.db
+	database main {
+		attach app /tmp/a.db
+	}
 }`},
 		{"bad backup method", `sqlite {
-	db app /tmp/a.db {
-		backup {
-			method cp
-			schedule @daily
-			dir /tmp/backups
+	database main {
+		attach app /tmp/a.db {
+			backup {
+				method cp
+				schedule @daily
+				dir /tmp/backups
+			}
 		}
 	}
 }`},
 		{"bad retain", `sqlite {
-	db app /tmp/a.db {
-		backup {
-			schedule @daily
-			dir /tmp/backups
-			retain -1
+	database main {
+		attach app /tmp/a.db {
+			backup {
+				schedule @daily
+				dir /tmp/backups
+				retain -1
+			}
 		}
 	}
 }`},
 		{"bad timeout", `sqlite {
 	timeout nonsense
-	db app /tmp/a.db
+	database main {
+		attach app /tmp/a.db
+	}
 }`},
 	}
 	for _, c := range cases {
@@ -215,7 +261,7 @@ func TestParseGlobalExpandsEnvInPaths(t *testing.T) {
 	}
 	decls := takeClusters()
 	if len(decls) != 1 || len(decls[0].dbs) != 1 {
-		t.Fatalf("clusters = %+v", decls)
+		t.Fatalf("databases = %+v", decls)
 	}
 	if decls[0].dbs[0].Path != "{env.CADDYSQLITE_TEST_DB}" {
 		t.Fatalf("path = %q, want the placeholder kept until provision", decls[0].dbs[0].Path)
@@ -274,7 +320,7 @@ func TestOptimizeDefaultsAndDisable(t *testing.T) {
 			}
 			decls := takeClusters()
 			if len(decls) != 1 || len(decls[0].dbs) != 1 {
-				t.Fatalf("clusters = %+v", decls)
+				t.Fatalf("databases = %+v", decls)
 			}
 			if got := decls[0].dbs[0].Optimize; got != c.want {
 				t.Fatalf("optimize = %s, want %s", got, c.want)
@@ -406,15 +452,15 @@ func FuzzParseGlobalOption(f *testing.F) {
 	}
 }`,
 		`sqlite {`,
-		`sqlite { cluster main { attach } }`,
-		`sqlite { cluster main { attach main } }`,
-		`sqlite { cluster main { attach temp /x } }`,
-		`sqlite { cluster main { attach app /x attach app /y } }`,
+		`sqlite { database main { attach } }`,
+		`sqlite { database main { attach main } }`,
+		`sqlite { database main { attach temp /x } }`,
+		`sqlite { database main { attach app /x attach app /y } }`,
 		`sqlite { batch_size }`,
-		`sqlite { batch_size 99999 cluster main { attach app /x } }`,
+		`sqlite { batch_size 99999 database main { attach app /x } }`,
 		`sqlite { timeout }`,
-		`sqlite { cluster main { attach app /x { backup { } } }`,
-		`sqlite { cluster main { attach app /x { backup { method } } }`,
+		`sqlite { database main { attach app /x { backup { } } }`,
+		`sqlite { database main { attach app /x { backup { method } } }`,
 		``,
 		`{`,
 	}
