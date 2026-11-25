@@ -863,6 +863,10 @@ example.com {
   bind mode, the REST snippet, backups, and the provision-time rejections. It
   also starts the image with no overrides, so a broken default config or snippet
   location fails the suite instead of surfacing on the first `docker run`.
+- `test/load.sh` drives concurrent load at the built image from a stdlib-only Go
+  generator in the builder container (no host Go, no network) and reports
+  throughput and latency percentiles for a cached read and a batched write. It
+  is a measurement, not a pass/fail gate; tune it with `DURATION` and `WORKERS`.
 
 ## Build
 
@@ -870,6 +874,7 @@ example.com {
 ./build.sh                       # builds the image (tags <repo>:test)
 sh test/unit.sh                  # gofmt, vet and unit tests in the builder image
 sh test/e2e.sh                   # runs the end-to-end suite against that image
+DURATION=5 WORKERS=50 sh test/load.sh   # load test against that image
 ```
 
 ## Known caveats
