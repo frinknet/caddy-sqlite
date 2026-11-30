@@ -238,6 +238,11 @@ func TestScratchWriteTarget(t *testing.T) {
 		{`INSERT INTO app.notes (id) SELECT id FROM media.assets; DELETE FROM media.assets`, "", true},
 		{`INSERT INTO "app"."notes" (id) VALUES (1)`, "app", false},
 		{`CREATE TABLE IF NOT EXISTS e2e.items (id INTEGER PRIMARY KEY)`, "e2e", false},
+		// A virtual table is created with VIRTUAL TABLE, so the target regex has
+		// to accept the keyword before it can see the schema.
+		{`CREATE VIRTUAL TABLE IF NOT EXISTS e2e.box USING rtree(id, minX, maxX)`, "e2e", false},
+		{`CREATE VIRTUAL TABLE e2e.vec_items USING vec0(embedding float[3])`, "e2e", false},
+		{`CREATE VIRTUAL TABLE box USING rtree(id, minX, maxX)`, "", false},
 		{`DROP TABLE e2e.items`, "e2e", false},
 		{`ALTER TABLE app.notes ADD COLUMN note TEXT`, "app", false},
 		{`REINDEX media.assets`, "media", false},

@@ -27,6 +27,17 @@ CREATE TABLE IF NOT EXISTS items (
     label  TEXT,
     tag_id INTEGER
 );
+-- Virtual tables are created here rather than by a route: the module prepares
+-- every handler's SQL at provision time, so a route that reads a virtual table
+-- needs it to exist before the first request.
+CREATE VIRTUAL TABLE IF NOT EXISTS box USING rtree(id, minX, maxX);
+CREATE VIRTUAL TABLE IF NOT EXISTS vec_items USING vec0(embedding float[3]);
+CREATE VIRTUAL TABLE IF NOT EXISTS report USING csv('/data/ext.csv');
+CREATE VIRTUAL TABLE IF NOT EXISTS files USING fsdir('/data');
+CREATE VIRTUAL TABLE IF NOT EXISTS env USING env();
+-- FTS5 is a driver build option, but its table still has to exist before the
+-- first request: every handler's SQL is prepared at provision time.
+CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(title, body);
 SQL
 
 cat > "$TMP/extra-migrations/0001_init.sql" << 'SQL'
@@ -50,6 +61,9 @@ SQL
 
 cat > "$TMP/scratch-migrations/0001_init.sql" << 'SQL'
 CREATE TABLE IF NOT EXISTS hits (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT);
+-- An unqualified CREATE VIRTUAL TABLE: the migration points the target at the
+-- scratch schema and leaves the module argument alone.
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body);
 SQL
 
 # A site-level database with a long TTL, so it outlives a shorter-TTL
@@ -58,6 +72,13 @@ cat > "$TMP/site-migrations/0001_init.sql" << 'SQL'
 CREATE TABLE IF NOT EXISTS site_items (id INTEGER PRIMARY KEY, label TEXT);
 INSERT INTO site_items (id, label) VALUES (1, 'site-first');
 SQL
+
+# ── CSV file read through the csv virtual table ────────
+cat > "$TMP/ext.csv" << 'CSV'
+id,status,note
+1,500,"boom, loudly"
+2,200,ok
+CSV
 
 # ── Template file for the {{ sqlite }} function ────────
 mkdir -p "$TMP/tpl"
@@ -271,6 +292,150 @@ import /data/snippets/rest.caddyfile
 		}
 	}
 
+	# Extensions the driver is built with: rtree, geopoly, JSON1 and sqlite-vec.
+	# Nothing here is configured by the module, so these routes are what fail if
+	# a driver bump drops one.
+	# A virtual table created at request time: the write classifier has to see
+	# the schema in `CREATE VIRTUAL TABLE`, which is a different keyword sequence
+	# from `CREATE TABLE`.
+	route /ext-create {
+		sqlite {
+			database default
+			query  "CREATE VIRTUAL TABLE IF NOT EXISTS e2e.box2 USING rtree(id, minX, maxX)"
+			output none
+			status 204
+		}
+	}
+
+	route /ext-seed {
+		sqlite {
+			database default
+			query  "INSERT INTO e2e.box (id, minX, maxX) VALUES (1, 0, 10), (2, 20, 30), (3, 100, 110)"
+			output none
+			status 204
+		}
+	}
+
+	route /ext-seed-vec {
+		sqlite {
+			database default
+			query  "INSERT INTO e2e.vec_items (rowid, embedding) VALUES (1, '[1,0,0]'), (2, '[0,1,0]')"
+			output none
+			status 204
+		}
+	}
+
+	route /ext-rtree {
+		sqlite {
+			database default
+			query  "SELECT id FROM e2e.box WHERE minX >= 20 AND maxX <= 30 ORDER BY id"
+			output json
+		}
+	}
+
+	route /ext-vec {
+		sqlite {
+			database default
+			query  "SELECT rowid, distance FROM e2e.vec_items WHERE embedding MATCH '[1,0,0]' AND k = 2 ORDER BY distance"
+			output json
+		}
+	}
+
+	route /ext-csv {
+		sqlite {
+			database default
+			query  "SELECT id, status, note FROM e2e.report ORDER BY id"
+			output json
+		}
+	}
+
+	# The scratch's own virtual table. The migration's unqualified CREATE is
+	# pointed at the scratch schema, so this is the path that breaks if that
+	# rewrite or the `temp.` rewrite in a handler regresses.
+	route /ext-scratch-fts-count {
+		sqlite {
+			database default
+			query  "SELECT name FROM temp.sqlite_master WHERE type = 'table'"
+			output json
+			cache  0
+		}
+	}
+
+	route /ext-scratch-fts-write {
+		sqlite {
+			database default
+			query  "INSERT INTO temp.fts (rowid, body) VALUES (1, 'quick brown fox')"
+			output none
+			status 204
+		}
+	}
+
+	route /ext-fsdir {
+		sqlite {
+			database default
+			query  "SELECT name, is_dir FROM e2e.files WHERE name = 'ext.csv'"
+			output json
+		}
+	}
+
+	route /ext-env {
+		sqlite {
+			database default
+			query  "SELECT name, value FROM e2e.env WHERE name = 'PATH'"
+			output json
+		}
+	}
+
+	route /ext-fts-create {
+		sqlite {
+			database default
+			query  "CREATE VIRTUAL TABLE IF NOT EXISTS e2e.docs USING fts5(title, body)"
+			output none
+			status 204
+		}
+	}
+
+	route /ext-fts-seed {
+		sqlite {
+			database default
+			query  "INSERT INTO e2e.docs (title, body) VALUES ('buy milk', 'shopping list'), ('walk dog', 'outside now')"
+			output none
+			status 204
+		}
+	}
+
+	route /ext-fts {
+		sqlite {
+			database default
+			query  "SELECT title FROM e2e.docs WHERE docs MATCH 'milk' ORDER BY rank"
+			output json
+		}
+	}
+
+	route /ext-math {
+		sqlite {
+			database default
+			query  "SELECT round(pow(2, 10)) AS p, soundex('Robert') AS sx"
+			output json
+		}
+	}
+
+	route /ext-json {
+		sqlite {
+			database default
+			query  "SELECT json_extract('{\"a\":{\"b\":2}}', '$.a.b') AS b, '{\"a\":\"x\"}' ->> '$.a' AS a, json_valid('{a:1}') AS bad"
+			output json
+		}
+	}
+
+	route /ext-geopoly {
+		sqlite {
+			database default
+			query  "SELECT geopoly_area(geopoly_blob('[[0,0],[10,0],[10,10],[0,10],[0,0]]')) AS area"
+			output json
+		}
+	}
+
 	# UDFs
 	route /http-get {
 		sqlite {
@@ -287,6 +452,16 @@ import /data/snippets/rest.caddyfile
 			query  "SELECT http_post(json_extract(?, '$.url'), json_extract(?, '$.data')) AS result"
 			bind   1 {http.request.body}
 			bind   2 {http.request.body}
+			output json
+		}
+	}
+
+	# regexp UDF backing the REGEXP operator
+	route /regexp {
+		sqlite {
+			database default
+			query  "SELECT 'abc123' REGEXP ? AS matched, 'abc' REGEXP '^a' AS anchored"
+			bind   1 {http.request.uri.query.pattern}
 			output json
 		}
 	}
@@ -422,13 +597,28 @@ docker run -d \
 	run --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1
 
 echo "=== Waiting for Caddy ==="
+READY=0
 for i in 1 2 3 4 5 6 7 8 9 10; do
 	if curl -sf http://127.0.0.1:$PORT/health >/dev/null 2>&1; then
 		echo "Caddy ready after ${i}s"
+		READY=1
 		break
 	fi
 	sleep 1
 done
+# A container that never answers is a config or startup failure, and its logs are
+# the only thing that says which. Print them instead of failing every later test
+# with a connection error.
+if [ "$READY" -eq 0 ]; then
+	echo "  FAIL: Caddy never answered on port $PORT"
+	docker logs "$CONTAINER_NAME" 2>&1 | tail -20 | sed 's/^/    /'
+	FAIL=$((FAIL + 1))
+	echo ""
+	echo "=========================================="
+	echo "  PASS: $PASS   FAIL: $FAIL"
+	echo "=========================================="
+	exit 1
+fi
 
 check() {
 	local desc="$1" expected="$2" actual="$3"
@@ -521,6 +711,9 @@ RESP=$(curl -sf -X POST -d '{"url":"http://127.0.0.1:80/health"}' http://127.0.0
 check "http_get returns the health body" 'alive' "$RESP"
 RESP=$(curl -sf -X POST -d '{"url":"http://127.0.0.1:80/health","data":"{}"}' http://127.0.0.1:$PORT/http-post)
 check "http_post returns the health body" 'alive' "$RESP"
+RESP=$(curl -sf -G --data-urlencode 'pattern=[0-9]+' http://127.0.0.1:$PORT/regexp)
+check "REGEXP matches via the UDF" '"matched":1' "$RESP"
+check "REGEXP anchors" '"anchored":1' "$RESP"
 
 # ── Test 10: output formats ────────────────────────────
 echo ""
@@ -853,6 +1046,48 @@ else
 	echo "  FAIL: expected a second scheduled backup, saw $BK_COUNT"
 	FAIL=$((FAIL + 1))
 fi
+
+# ── Test 14b: extensions compiled into the driver ──────
+# rtree, geopoly, JSON1 and sqlite-vec are driver build options, not module
+# configuration. A driver bump that drops one must fail here.
+echo ""
+echo "=== Test 14b: driver extensions ==="
+check "virtual table created at request time" '204' \
+	"$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/ext-create)"
+check "rtree seed" '204' "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/ext-seed)"
+check "vec0 seed" '204' "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/ext-seed-vec)"
+check "rtree range returns only the matching row" '"id":2' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-rtree 2>/dev/null || true)"
+check "vec0 nearest neighbour is rowid 1" '"rowid":1' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-vec 2>/dev/null || true)"
+check "csv virtual table returns its rows" '"note":"boom, loudly"' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-csv 2>/dev/null || true)"
+check "fsdir lists a known file" '"name":"ext.csv"' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-fsdir 2>/dev/null || true)"
+check "fsdir reports a file as not a directory" '"is_dir":0' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-fsdir 2>/dev/null || true)"
+check "env exposes the process environment" '"name":"PATH"' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-env 2>/dev/null || true)"
+check "json_extract and ->> work" '"b":2' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-json 2>/dev/null || true)"
+check "json_valid rejects malformed json" '"bad":0' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-json 2>/dev/null || true)"
+check "geopoly_area is the square's area" '"area":100' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-geopoly 2>/dev/null || true)"
+check "fts5 virtual table is created at request time" '204' \
+	"$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/ext-fts-create)"
+check "fts5 table accepts rows" '204' \
+	"$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/ext-fts-seed)"
+check "fts5 matches a token" '"title":"buy milk"' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-fts 2>/dev/null || true)"
+check "math builtins are linked in" '"p":1024' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-math 2>/dev/null || true)"
+check "soundex is linked in" '"sx":"R163"' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-math 2>/dev/null || true)"
+check "virtual table in the scratch exists" '"name":"fts"' \
+	"$(curl -sf http://127.0.0.1:$PORT/ext-scratch-fts-count 2>/dev/null || true)"
+check "virtual table in the scratch accepts a write" '204' \
+	"$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/ext-scratch-fts-write)"
 
 # ── Test 15: provision-time validation ─────────────────
 echo ""

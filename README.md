@@ -84,6 +84,16 @@ A database with no `temp` block has no scratch schema at all, and `temp.x` in SQ
 fails with SQLite's own `no such table`. `attach temp` is rejected: the scratch
 space is declared with the `temp` block, not attached as a file.
 
+A scratch migration may create a virtual table, and the unqualified name is
+what to write: the migration points the target at the scratch schema and leaves
+the module argument alone, so the file path in `USING csv('/srv/report.csv')`
+survives verbatim.
+
+```sql
+CREATE TABLE IF NOT EXISTS hits (id INTEGER PRIMARY KEY, path TEXT);
+CREATE VIRTUAL TABLE IF NOT EXISTS report USING csv('/srv/report.csv');
+```
+
 ## Directives
 
 ### `sqlite` — global block
@@ -660,6 +670,87 @@ Two more properties:
 
 **Do not put `PRAGMA optimize` in a handler** — at request rate it is a no-op with
 per-request overhead. This sub-directive exists precisely to prevent that.
+
+## Extensions
+
+The driver is `modernc.org/sqlite`, a transpiled SQLite with no cgo, so what is
+available is decided at build time rather than configured. These are compiled in
+and need no Caddyfile syntax:
+
+| Feature | What you get |
+|---|---|
+| JSON1 | `json_extract`, `json_patch`, `json_group_array`, `json_valid`, `json_type`, and the `->` / `->>` operators |
+| FTS5 | `CREATE VIRTUAL TABLE … USING fts5(…)` |
+| rtree | `CREATE VIRTUAL TABLE … USING rtree(id, minX, maxX, …)` |
+| geopoly | `CREATE VIRTUAL TABLE … USING geopoly(…)`, `geopoly_area`, `geopoly_within` |
+| sqlite-vec | `CREATE VIRTUAL TABLE … USING vec0(embedding float[N])`, `vec_*` functions, KNN via `MATCH … AND k = n` |
+| math, soundex | `sin`, `log`, `pow`, `soundex`, and the rest of SQLite's math builtins |
+| dbstat, dbpage, session, RBU | the `sqlite_dbpage`/`sqlite_dbstat` virtual tables and the session/RBU APIs |
+| csv | `CREATE VIRTUAL TABLE … USING csv('/path/report.csv')`, the file's header naming the columns |
+| fsdir | `CREATE VIRTUAL TABLE … USING fsdir('/srv/www')`, one row per directory entry |
+| env | `CREATE VIRTUAL TABLE … USING env()`, the process environment as `name`/`value` rows |
+
+A virtual table lives in the file it is created in, so it is addressed by its
+schema like any other table and read through the same cache:
+
+```caddyfile
+route /near {
+	sqlite {
+		database default
+		query "SELECT rowid, distance FROM app.vec_items
+		       WHERE embedding MATCH :q AND k = 5 ORDER BY distance"
+		bind  q {http.request.uri.query.q}
+		output json
+	}
+}
+```
+
+Three modules are ours rather than the driver's: `csv`, `fsdir` and `env`.
+
+`fsdir` lists a directory, sorted by name, with `name`, `path`, `size`, `mtime`
+(Unix seconds) and `is_dir` (1 for a directory, 0 for a file). A symlink is
+reported as the link, not its target. `env` is the environment the Caddy process
+was started with, sorted by name, and is a snapshot taken when the table is
+created.
+
+The `csv` module is a **declared** table, not an eponymous one: the driver's vtab bridge always
+installs `xCreate`, so `FROM csv(...)` is not available and the file is fixed
+when the table is created.
+
+```sql
+CREATE VIRTUAL TABLE report USING csv('/srv/www/report.csv');
+SELECT status, COUNT(*) FROM report GROUP BY status;
+```
+
+Every column is TEXT and the header row names them; an empty header field becomes
+`col_N`. There is no constraint pushdown, so a `WHERE` clause is evaluated over
+the scan. The path is stored in the database, so it is whatever the DDL said and
+a per-request path is not this module's job.
+
+Three user-defined functions are ours as well: `http_get(url)`,
+`http_post(url, body[, content_type])` and `regexp(pattern, text)`. The first two
+fetch a URL and return the body as TEXT (`NULL` on transport failure, 1 MiB cap).
+`regexp` backs SQLite's `REGEXP` operator, so `X REGEXP Y` is `regexp(Y, X)`: the
+pattern is the first argument. It uses Caddy's regexp engine
+(`caddyhttp.MatchRegexp`, RE2), case-sensitive by default, with `(?i)` for a
+case-insensitive match; a pattern that does not compile is a SQL error and a
+`NULL` text yields `NULL`.
+
+**There are no loadable extensions.** The driver is pure Go: there is no
+`dlopen`, so `load_extension` and `SELECT load_extension(…)` are unavailable, and
+a `.so` cannot be pointed at from the Caddyfile. An extension has to be compiled
+in, either as a driver build option (the table above) or as a Go package linked
+into the binary.
+
+Two behaviours worth knowing, both asserted in `pkg/database/extensions_test.go`:
+
+- **`->` returns text, `->>` returns a typed value.** `SELECT '{"a":1}' -> '$.a'`
+  is the string `"1"`, not the integer `1`. Use `json_extract` or `->>` when a
+  handler binds the result.
+- **`geopoly_within` is asymmetric in this build.** `geopoly_within(literal,
+  _shape)` answers true and `geopoly_within(_shape, literal)` answers false for
+  the same pair, the reverse of SQLite's documentation. The stored shape is the
+  second argument.
 
 ## Tuning reference
 

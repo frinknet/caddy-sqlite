@@ -11,6 +11,12 @@ func init() {
 	if err := database.RegisterHTTPFuncs(); err != nil {
 		panic(err)
 	}
+	if err := database.RegisterRegexpFunc(); err != nil {
+		panic(err)
+	}
+	if err := database.RegisterVTabModules(); err != nil {
+		panic(err)
+	}
 
 	caddy.RegisterModule(plugin.Engine{})
 	caddy.RegisterModule(new(plugin.SQLite))

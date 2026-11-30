@@ -13,7 +13,7 @@ import (
 )
 
 var (
-	scratchCreateRe = regexp.MustCompile(`(?is)\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?(TABLE|VIEW|INDEX|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*|"[^"]+"|\[[^\]]+\])(?:\.[A-Za-z_][A-Za-z0-9_]*)?`)
+	scratchCreateRe = regexp.MustCompile(`(?is)\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?(VIRTUAL\s+TABLE|TABLE|VIEW|INDEX|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*|"[^"]+"|\[[^\]]+\])(?:\.[A-Za-z_][A-Za-z0-9_]*)?`)
 )
 
 func Apply(ctx context.Context, db *sql.DB, fsys fs.FS, dir string) error {
@@ -32,9 +32,12 @@ func ApplyConn(ctx context.Context, conn *sql.Conn, fsys fs.FS, dir, schema stri
 		fsys, dir)
 }
 
-// qualifyScratch points unqualified CREATE/DROP targets at the scratch schema,
+// qualifyScratch points an unqualified CREATE target at the scratch schema,
 // because an unqualified name in a migration resolves to the pool's main
 // database, not to the attached scratch space the migration is meant to fill.
+// A target that already names a schema is left alone, and so is the module
+// argument of a virtual table: `USING csv('/srv/report.csv')` has no schema to
+// qualify and rewriting inside it would corrupt the path.
 func qualifyScratch(body, schema string) string {
 	if schema == "" {
 		return body

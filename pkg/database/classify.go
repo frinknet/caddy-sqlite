@@ -146,7 +146,7 @@ var (
 	insertTargetRe = regexp.MustCompile(`(?is)\b(?:INSERT|REPLACE)\s+(?:OR\s+\w+\s+)?INTO\s+([^\s(,]+)`)
 	updateTargetRe = regexp.MustCompile(`(?is)\bUPDATE\s+(?:OR\s+\w+\s+)?([^\s(,]+)`)
 	deleteTargetRe = regexp.MustCompile(`(?is)\bDELETE\s+FROM\s+([^\s(,]+)`)
-	createTargetRe = regexp.MustCompile(`(?is)\bCREATE\s+(?:TEMP|TEMPORARY\s+)?(?:TABLE|VIEW|INDEX|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(,]+)`)
+	createTargetRe = regexp.MustCompile(`(?is)\bCREATE\s+(?:TEMP|TEMPORARY\s+)?(?:VIRTUAL\s+TABLE|TABLE|VIEW|INDEX|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(,]+)`)
 	dropTargetRe   = regexp.MustCompile(`(?is)\bDROP\s+(?:TABLE|VIEW|INDEX|TRIGGER)\s+(?:IF\s+EXISTS\s+)?([^\s(,]+)`)
 	alterTargetRe  = regexp.MustCompile(`(?is)\bALTER\s+TABLE\s+([^\s(,]+)`)
 	reindexRe      = regexp.MustCompile(`(?is)\bREINDEX\s+([^\s(,]+)`)

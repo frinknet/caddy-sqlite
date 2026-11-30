@@ -161,3 +161,31 @@ func TestQualifyScratchPointsAtSchema(t *testing.T) {
 		t.Fatalf("an already qualified name must be left alone: %s", kept)
 	}
 }
+
+// A virtual table is created with the VIRTUAL TABLE keyword pair, and its module
+// argument is a path, not a name: qualifying the target has to leave the
+// argument untouched.
+func TestQualifyScratchLeavesVirtualTableModuleArgument(t *testing.T) {
+	cases := []struct {
+		sql  string
+		want string
+	}{
+		{
+			`CREATE VIRTUAL TABLE docs USING fts5(body)`,
+			`CREATE VIRTUAL TABLE scratch.docs USING fts5(body)`,
+		},
+		{
+			`CREATE VIRTUAL TABLE IF NOT EXISTS report USING csv('/srv/report.csv')`,
+			`CREATE VIRTUAL TABLE IF NOT EXISTS scratch.report USING csv('/srv/report.csv')`,
+		},
+		{
+			`CREATE VIRTUAL TABLE app.vec USING vec0(embedding float[2])`,
+			`CREATE VIRTUAL TABLE app.vec USING vec0(embedding float[2])`,
+		},
+	}
+	for _, c := range cases {
+		if got := qualifyScratch(c.sql, "scratch"); got != c.want {
+			t.Errorf("qualifyScratch(%q) = %q, want %q", c.sql, got, c.want)
+		}
+	}
+}
