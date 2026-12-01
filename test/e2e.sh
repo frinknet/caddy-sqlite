@@ -1334,6 +1334,28 @@ neg "missing env var fails" "$TMP/neg-env.Caddyfile" 'CADDYSQLITE_E2E_UNSET'
 neg "unsupported backup method fails" "$TMP/neg-method.Caddyfile" 'unsupported method'
 neg "continue with output fails" "$TMP/neg-continue-output.Caddyfile" 'cannot be combined with output'
 
+# A defaults-only global block declares no databases anywhere: per the README it
+# only asserts the app exists, so the config must validate rather than abort
+# with "no database declared".
+cat > "$TMP/pos-bare-global.Caddyfile" << 'CADDY'
+{
+	admin off
+	sqlite {
+		batch_size    128
+		batch_timeout 5ms
+		cache_ttl     5s
+		cache_max     1000
+		timeout       30s
+	}
+}
+:8080 {
+	respond "ok"
+}
+CADDY
+RESP=$(docker run --rm -v "$TMP/pos-bare-global.Caddyfile:/etc/caddy/Caddyfile:ro" "$IMAGE" \
+	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
+check "a defaults-only global sqlite block validates" 'Valid configuration' "$RESP"
+
 # ── Test 16: the image boots on its shipped config ─────
 # Every other test mounts a generated Caddyfile, so only this one exercises
 # /srv/www/Caddyfile and the snippet location the image actually ships. A

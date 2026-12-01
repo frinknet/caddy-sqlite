@@ -431,9 +431,6 @@ func (m *Engine) Provision(ctx caddy.Context) error {
 	m.engine = p.engine
 
 	clusters := takeClusters()
-	if len(clusters) == 0 && len(p.dbs) == 0 {
-		return fmt.Errorf("sqlite: no database declared: add a `sqlite { database <name> { attach ... } }` block in a site or the global block")
-	}
 
 	// Two sites naming one cluster share it: their databases join one pool,
 	// one cache and one scratch. The first declaration fixes the defaults, and

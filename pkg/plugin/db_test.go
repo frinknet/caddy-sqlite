@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"go.uber.org/zap"
 )
@@ -82,6 +83,45 @@ func TestParseGlobalEngineKnobs(t *testing.T) {
 	}
 	if p.engine.Timeout != 2*time.Second {
 		t.Fatalf("timeout = %s", p.engine.Timeout)
+	}
+}
+
+func TestProvisionBareGlobalBlock(t *testing.T) {
+	// A defaults-only global block declares no databases anywhere. Per the
+	// README it only asserts the app exists, so provisioning must succeed with
+	// an empty engine rather than fail with "no database declared".
+	takeClusters()
+	d := caddyfile.NewTestDispenser(`sqlite {
+	batch_size    128
+	batch_timeout 5ms
+	cache_ttl     5s
+	cache_max     1000
+	timeout       30s
+}`)
+	if _, err := ParseGlobalOption(d, nil); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	m := new(Engine)
+	if err := m.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("provision a bare global block: %v", err)
+	}
+	t.Cleanup(m.cleanup)
+
+	if len(m.clusters) != 0 || len(m.order) != 0 || m.fallback != nil {
+		t.Fatalf("empty engine should have no clusters: clusters=%d order=%d fallback=%v",
+			len(m.clusters), len(m.order), m.fallback)
+	}
+	if m.engine.BatchSize != 128 || m.engine.CacheMax != 1000 {
+		t.Fatalf("engine defaults = %+v", m.engine)
+	}
+	// Any handler that asks for a database must get a clear error, not a nil
+	// runtime: the app exists but serves no schema.
+	if _, err := m.Cluster(""); err == nil {
+		t.Fatal("an empty engine must reject an unnamed cluster lookup")
+	}
+	if _, err := m.Cluster("main"); err == nil {
+		t.Fatal("an empty engine must reject a named cluster lookup")
 	}
 }
 
