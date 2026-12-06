@@ -66,8 +66,9 @@ func (p *Pool) Acquire(ctx context.Context, path string, profile Profile) (*DB, 
 	}
 	if !profile.ReadOnly && profile.BatchSize > 0 {
 		db.batcher = NewBatcher(sqlDB, &db.gen, BatchConfig{
-			Size:    profile.BatchSize,
-			Timeout: profile.BatchTimeout,
+			Size:          profile.BatchSize,
+			Timeout:       profile.BatchTimeout,
+			CommitTimeout: profile.Timeout,
 		})
 	}
 	p.dbs[path] = db

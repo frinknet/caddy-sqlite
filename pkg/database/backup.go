@@ -22,6 +22,11 @@ type BackupConfig struct {
 	Name     string
 }
 
+// backupTimeout bounds one scheduled backup. VACUUM INTO needs a read
+// transaction and can block on a writer, so an unbounded run would lose its
+// cron goroutine permanently.
+const backupTimeout = 10 * time.Minute
+
 type BackupScheduler struct {
 	cfg BackupConfig
 	db  *sql.DB
@@ -63,7 +68,11 @@ func (s *BackupScheduler) Close() {
 }
 
 func (s *BackupScheduler) run() {
-	if err := s.RunOnce(context.Background()); err != nil {
+	// A backup with no deadline loses its cron goroutine for good if VACUUM
+	// INTO wedges on a lock, so the scheduled run is bounded.
+	ctx, cancel := context.WithTimeout(context.Background(), backupTimeout)
+	defer cancel()
+	if err := s.RunOnce(ctx); err != nil {
 		s.log.Warn("backup failed", zap.Error(err))
 	}
 }

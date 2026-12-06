@@ -6,7 +6,14 @@ import (
 )
 
 func (b *Batcher) commitBatch(batch []*batchReq) {
+	// A batch runs on its own context so one hung statement cannot block every
+	// later write to the schema. The per-schema `timeout` bounds it.
 	ctx := context.Background()
+	cancel := func() {}
+	if b.commit > 0 {
+		ctx, cancel = context.WithTimeout(ctx, b.commit)
+	}
+	defer cancel()
 	tx, err := b.db.BeginTx(ctx, nil)
 	if err != nil {
 		for _, r := range batch {

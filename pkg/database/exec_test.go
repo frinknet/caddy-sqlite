@@ -83,3 +83,56 @@ func TestBatcherRollbackStatementFailsWholeBatch(t *testing.T) {
 		t.Fatalf("generation = %d, want 0: a failed commit must not invalidate the cache", got)
 	}
 }
+
+// A commit with no bound must not leave the batch waiting: a zero
+// CommitTimeout is the "no deadline" case and has to behave like before.
+func TestBatcherCommitWithoutDeadline(t *testing.T) {
+	db := newBatchedDB(t, Profile{BatchSize: 8, BatchTimeout: 2 * time.Millisecond})
+	if db.batcher.commit != 0 {
+		t.Fatalf("commit = %s, want 0 (no deadline)", db.batcher.commit)
+	}
+	if _, err := db.SQL().Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.WriteStmt(context.Background(), `INSERT INTO t (id, v) VALUES (1, 'a')`, nil, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+}
+
+// The per-schema timeout must bound the commit: a statement that outlives it
+// fails instead of blocking every later write to the schema.
+func TestBatcherCommitHonorsTimeout(t *testing.T) {
+	db := newBatchedDB(t, Profile{
+		BatchSize:    8,
+		BatchTimeout: 2 * time.Millisecond,
+		Timeout:      20 * time.Millisecond,
+		CacheTTL:     time.Minute,
+		CacheMax:     8,
+	})
+	if db.batcher.commit != 20*time.Millisecond {
+		t.Fatalf("commit = %s, want 20ms", db.batcher.commit)
+	}
+	if _, err := db.SQL().Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// A recursive CTE that runs for far longer than the commit deadline.
+	slow := `INSERT INTO t (id, v) ` +
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 30000000) ` +
+		`SELECT x, 'v' FROM c`
+	if _, err := db.WriteStmt(context.Background(), slow, nil, false); err == nil {
+		t.Fatal("want the commit to hit the deadline")
+	}
+
+	// The batcher is still usable: a later write lands.
+	if _, err := db.WriteStmt(context.Background(), `INSERT INTO t (id, v) VALUES (1, 'ok')`, nil, false); err != nil {
+		t.Fatalf("later write: %v", err)
+	}
+	var n int
+	if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM t WHERE v = 'ok'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("rows = %d, want 1", n)
+	}
+}

@@ -55,7 +55,7 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 	admin off
 	sqlite {
 		batch_size    128
-		batch_timeout 5ms
+		batch_timeout 1ms
 		cache_ttl     5s
 		cache_max     1000
 		timeout       30s

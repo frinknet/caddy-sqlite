@@ -104,7 +104,7 @@ here or inside a site (see below).
 ```caddyfile
 sqlite {
 	batch_size    <int>       # 1..4096, default 128
-	batch_timeout <duration>  # >0 and <=1s, default 5ms
+	batch_timeout <duration>  # >0 and <=1s, default 1ms
 	cache_ttl     <duration>  # default 5s; 0 disables caching
 	cache_max     <int>       # default 1000
 	timeout       <duration>  # default 0 (no deadline)
@@ -202,10 +202,10 @@ evicts another database's entries, because each database has its own cache.
 | Option | Type | Default | Notes |
 |---|---|---|---|
 | `batch_size` | int | `128` | Writes per transaction, applied per database. |
-| `batch_timeout` | duration | `5ms` | How long a batch waits before committing. |
+| `batch_timeout` | duration | `1ms` | How long a batch waits before committing. |
 | `cache_ttl` | duration | `5s` | TTL of the shared read cache. `0` disables it. |
 | `cache_max` | int | `1000` | Entries in the database's cache; per database, caps that schema's share. |
-| `timeout` | duration | disabled | Deadline for every statement: reads, writes, `dynamic`, templates and background jobs. |
+| `timeout` | duration | disabled | Deadline for every statement: reads, writes, `dynamic`, templates and background jobs. On a write it also bounds the batch's commit, so one hung statement cannot block every later write to that schema. |
 | `database <name>` | — | — | One pool, one cache, one optional scratch. The name is any string without whitespace. |
 | `attach <name> <file>` | — | — | Mounts a file as a schema. `<name>` is what queries use. |
 | `migrate <dir>` | — | disabled | Required arg. Reads `.sql` files from `<dir>` at startup. |
@@ -305,6 +305,12 @@ from the statement itself — `INSERT/REPLACE INTO`, `UPDATE`, `DELETE FROM`,
 
 Reads are not parsed: they may touch as many schemas as they like, and a wrong
 name is SQLite's error to report.
+
+**A write the caller stopped waiting for does not land.** The batching window and
+the commit are bounded by the schema's `timeout`, and a request whose deadline
+has already expired is dropped before it is queued. Without that, `Submit` would
+report the deadline to the caller while the commit still ran, so a client that
+timed out and retried would get a duplicate it was told never happened.
 
 A ready-made CRUD resource built on this directive — list, create, fetch, update,
 patch and delete with the right status codes — ships in `www/rest.caddyfile`;
@@ -557,7 +563,9 @@ reused. Requires SQLite 3.27.0+.
 
 **Schedule:** one goroutine per database with a cron scheduler. The backup runs
 `VACUUM INTO` on its own connection, not through the batcher. A failed backup logs
-a warning and retries on the next tick; it does not affect the request path.
+a warning and retries on the next tick; it does not affect the request path. Each
+scheduled run is bounded (10 minutes), so a `VACUUM INTO` that wedges on a lock
+cannot lose the scheduler goroutine for good.
 
 **Retention:** `retain N` keeps the N most recent files matching `<name>-*.db` in
 `dir` (newest by modification time), deleting older ones after a successful backup.
@@ -860,7 +868,7 @@ accepted by the snippet.
 
 	sqlite {
 		batch_size    128
-		batch_timeout 5ms
+		batch_timeout 1ms
 		cache_ttl     5s
 		cache_max     1000
 		timeout       30s

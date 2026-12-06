@@ -162,3 +162,42 @@ func backupFiles(t *testing.T, dir, name string) []string {
 	}
 	return out
 }
+
+// A scheduled backup must be bounded: an unbounded VACUUM INTO that wedges on
+// a lock would lose the cron goroutine for good.
+func TestBackupRunIsBounded(t *testing.T) {
+	if backupTimeout <= 0 {
+		t.Fatalf("backupTimeout = %s, want a bound", backupTimeout)
+	}
+}
+
+// RunOnce must still work with a caller-supplied deadline.
+func TestBackupRunOnceHonorsContext(t *testing.T) {
+	dir := t.TempDir()
+	db := openFile(t, filepath.Join(dir, "bk.db"))
+	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewBackupScheduler(BackupConfig{
+		Schedule: "@every 1s",
+		Dir:      filepath.Join(dir, "out"),
+		Retain:   2,
+	}, db, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := s.RunOnce(ctx); err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("backups = %d, want 1", len(entries))
+	}
+}

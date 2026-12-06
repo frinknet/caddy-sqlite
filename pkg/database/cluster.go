@@ -112,8 +112,9 @@ func OpenCluster(ctx context.Context, attaches []Attach, writable []string, prof
 		p := c.profileFor([]string{s}, ScratchSchema)
 		if p.BatchSize > 0 {
 			c.batchers[s] = NewBatcher(anchor, gen, BatchConfig{
-				Size:    p.BatchSize,
-				Timeout: p.BatchTimeout,
+				Size:          p.BatchSize,
+				Timeout:       p.BatchTimeout,
+				CommitTimeout: p.Timeout,
 			})
 		}
 	}

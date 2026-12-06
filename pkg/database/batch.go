@@ -12,7 +12,21 @@ import (
 type BatchConfig struct {
 	Size    int
 	Timeout time.Duration
+
+	// CommitTimeout bounds one batch's transaction. Zero means no bound.
+	// It is the per-schema `timeout` knob: without it a single hung
+	// statement blocks every later write to that schema.
+	CommitTimeout time.Duration
 }
+
+// Defaults applied when a BatchConfig leaves a field zero. The timeout is kept
+// short so a lone writer does not wait out a window it gets nothing from: a
+// batch groups writes that are already queued, and at 1ms a busy endpoint still
+// gathers a full batch while an idle one answers immediately.
+const (
+	defaultBatchSize    = 128
+	defaultBatchTimeout = time.Millisecond
+)
 
 type BatchResult struct {
 	Rows     []map[string]any
@@ -37,6 +51,7 @@ type Batcher struct {
 	gen     *atomic.Uint64
 	size    int
 	timeout time.Duration
+	commit  time.Duration
 	ch      chan *batchReq
 	done    chan struct{}
 	mu      sync.RWMutex
@@ -45,14 +60,14 @@ type Batcher struct {
 
 func NewBatcher(db *sql.DB, gen *atomic.Uint64, cfg BatchConfig) *Batcher {
 	if cfg.Size <= 0 {
-		cfg.Size = 128
+		cfg.Size = defaultBatchSize
 	}
 	if cfg.Timeout <= 0 {
-		cfg.Timeout = 5 * time.Millisecond
+		cfg.Timeout = defaultBatchTimeout
 	}
 	b := &Batcher{
 		db: db, gen: gen,
-		size: cfg.Size, timeout: cfg.Timeout,
+		size: cfg.Size, timeout: cfg.Timeout, commit: cfg.CommitTimeout,
 		ch:   make(chan *batchReq, cfg.Size*4),
 		done: make(chan struct{}),
 	}
@@ -61,11 +76,23 @@ func NewBatcher(db *sql.DB, gen *atomic.Uint64, cfg BatchConfig) *Batcher {
 }
 
 func (b *Batcher) Submit(ctx context.Context, sqlText string, args []any, returns bool) (*BatchResult, error) {
+	// A request whose deadline has already passed must not be queued: the
+	// commit runs on its own context, so once queued it would land even
+	// though the caller has been told it failed.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	r := &batchReq{sqlText: sqlText, args: args, returns: returns, reply: make(chan batchReply, 1)}
 	b.mu.RLock()
 	if b.closed {
 		b.mu.RUnlock()
 		return nil, errors.New("batcher: closed")
+	}
+	// Recheck under the same lock that guards the queue: a deadline that
+	// expires between the check above and the push must not slip through.
+	if err := ctx.Err(); err != nil {
+		b.mu.RUnlock()
+		return nil, err
 	}
 	select {
 	case b.ch <- r:
@@ -98,21 +125,27 @@ func (b *Batcher) Close() error {
 func (b *Batcher) run() {
 	defer close(b.done)
 	for first := range b.ch {
-		batch := []*batchReq{first}
-		timer := time.NewTimer(b.timeout)
-	fill:
-		for len(batch) < b.size {
-			select {
-			case r, ok := <-b.ch:
-				if !ok {
-					break fill
-				}
-				batch = append(batch, r)
-			case <-timer.C:
+		b.commitBatch(b.next(first))
+	}
+}
+
+// next collects the batch a lone request starts: the request itself, then
+// whatever else is queued, up to batch_size or until the window closes.
+func (b *Batcher) next(first *batchReq) []*batchReq {
+	batch := []*batchReq{first}
+	timer := time.NewTimer(b.timeout)
+fill:
+	for len(batch) < b.size {
+		select {
+		case r, ok := <-b.ch:
+			if !ok {
 				break fill
 			}
+			batch = append(batch, r)
+		case <-timer.C:
+			break fill
 		}
-		timer.Stop()
-		b.commitBatch(batch)
 	}
+	timer.Stop()
+	return batch
 }

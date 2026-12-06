@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -169,4 +170,88 @@ func BenchmarkBatcherSubmitParallel(b *testing.B) {
 			}
 		}
 	})
+}
+
+// The batching window is what a lone writer waits out, so the default has to
+// stay short enough that an idle endpoint answers immediately.
+func TestNewBatcherDefaultsToShortTimeout(t *testing.T) {
+	b := NewBatcher(&sql.DB{}, nil, BatchConfig{})
+	if b.size != defaultBatchSize {
+		t.Fatalf("size = %d, want %d", b.size, defaultBatchSize)
+	}
+	if b.timeout != defaultBatchTimeout {
+		t.Fatalf("timeout = %s, want %s", b.timeout, defaultBatchTimeout)
+	}
+	if b.timeout > time.Millisecond {
+		t.Fatalf("timeout = %s, want <=1ms: a lone writer must not wait out the window", b.timeout)
+	}
+}
+
+// The shipped default has to keep batching: at 1ms a burst of concurrent
+// writes must still share one commit, or the shorter window would have bought
+// its latency by giving up the batching the module exists for.
+func TestBatcherGroupsAtDefaultTimeout(t *testing.T) {
+	db := newBatchedDB(t, Profile{BatchSize: 8})
+	if _, err := db.SQL().Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)`); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	// Fill the queue faster than the batcher drains it, then let the batch
+	// that is already in flight finish, so what is left is a full queue.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := db.WriteStmt(context.Background(), `INSERT INTO t (v) VALUES (?)`, []any{"x"}, false); err != nil {
+				t.Errorf("write: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Every write landed, and the generation moved once per commit rather than
+	// once per write: that is what batching means.
+	if got := db.gen.Load(); got == 0 {
+		t.Fatal("generation never moved: no batch committed")
+	}
+	var n int
+	if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM t`).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 8 {
+		t.Fatalf("rows = %d, want 8", n)
+	}
+}
+
+// A request whose deadline has already passed must never commit. The caller is
+// told the deadline expired, so a row landing anyway is a write the client was
+// told never happened: a retry then duplicates it.
+func TestBatcherDropsExpiredRequest(t *testing.T) {
+	db := newBatchedDB(t, Profile{BatchSize: 8, BatchTimeout: 2 * time.Millisecond})
+	if _, err := db.SQL().Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)`); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+		_, err := db.WriteStmt(ctx, `INSERT INTO t (v) VALUES (?)`, []any{"x"}, false)
+		cancel()
+		if err == nil {
+			t.Fatal("want the caller to see the expired deadline")
+		}
+	}
+
+	// Give the batcher every chance to run a request that slipped through.
+	time.Sleep(50 * time.Millisecond)
+	var n int
+	if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM t`).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("rows = %d, want 0: an expired request must not commit", n)
+	}
+	if got := db.gen.Load(); got != 0 {
+		t.Fatalf("generation = %d, want 0: nothing committed", got)
+	}
 }

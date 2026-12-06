@@ -26,7 +26,7 @@ const (
 	defaultOptimizeInterval = 24 * time.Hour
 
 	defaultBatchSize    = 128
-	defaultBatchTimeout = 5 * time.Millisecond
+	defaultBatchTimeout = time.Millisecond
 	defaultCacheTTL     = 5 * time.Second
 	defaultCacheMax     = 1000
 
