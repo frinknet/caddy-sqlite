@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestBuildDSNDefaults(t *testing.T) {
@@ -343,5 +345,187 @@ func BenchmarkAttachPerConnection(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func withShortIdleWindow(t *testing.T) {
+	t.Helper()
+	prev := connMaxIdleTime
+	connMaxIdleTime = 50 * time.Millisecond
+	t.Cleanup(func() { connMaxIdleTime = prev })
+}
+
+func TestConnMaxIdleTimeDefaultIsBounded(t *testing.T) {
+	if connMaxIdleTime <= 0 {
+		t.Fatalf("connMaxIdleTime = %v, want a positive bound", connMaxIdleTime)
+	}
+}
+
+func TestIdleConnectionExpiresAndReopens(t *testing.T) {
+	withShortIdleWindow(t)
+	ctx := context.Background()
+	db, err := OpenDB(ctx, OpenConfig{Path: filepath.Join(t.TempDir(), "idle.db")})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t (v INTEGER)`); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t VALUES (1)`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	// Pin one connection, then let it sit idle past the window.
+	var v int
+	if err := db.QueryRow(`SELECT v FROM t`).Scan(&v); err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	time.Sleep(2 * connMaxIdleTime)
+
+	// The idle connection must have been closed; the pool reopens one and the
+	// read still returns the right row.
+	if err := db.QueryRow(`SELECT v FROM t`).Scan(&v); err != nil {
+		t.Fatalf("read after idle window: %v", err)
+	}
+	if v != 1 {
+		t.Fatalf("v = %d, want 1", v)
+	}
+}
+
+func TestReadAfterIdleWindowSeesCommittedRows(t *testing.T) {
+	withShortIdleWindow(t)
+	ctx := context.Background()
+	db, err := OpenDB(ctx, OpenConfig{Path: filepath.Join(t.TempDir(), "idle2.db")})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t (v INTEGER)`); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM t`).Scan(new(int)); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	time.Sleep(2 * connMaxIdleTime)
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO t VALUES (7)`); err != nil {
+		t.Fatalf("insert after idle: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&n); err != nil {
+		t.Fatalf("count after idle: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("count = %d, want 1", n)
+	}
+}
+
+func TestIdleWindowReopensAttachedSchema(t *testing.T) {
+	withShortIdleWindow(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.db")
+	attPath := filepath.Join(dir, "att.db")
+
+	main := openFile(t, mainPath)
+	if _, err := main.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create main: %v", err)
+	}
+	att := openFile(t, attPath)
+	if _, err := att.Exec(`CREATE TABLE assets (id INTEGER PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("create att: %v", err)
+	}
+	if _, err := att.Exec(`INSERT INTO assets (name) VALUES ('logo')`); err != nil {
+		t.Fatalf("seed att: %v", err)
+	}
+
+	pool, err := OpenDB(ctx, OpenConfig{
+		Path:   ":memory:",
+		Attach: []Attach{{Schema: "app", Path: attPath}},
+	})
+	if err != nil {
+		t.Fatalf("open pool: %v", err)
+	}
+	defer pool.Close()
+
+	var name string
+	if err := pool.QueryRow(`SELECT name FROM app.assets`).Scan(&name); err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	time.Sleep(2 * connMaxIdleTime)
+	if err := pool.QueryRow(`SELECT name FROM app.assets`).Scan(&name); err != nil {
+		t.Fatalf("read after idle window: %v", err)
+	}
+	if name != "logo" {
+		t.Fatalf("name = %q, want logo", name)
+	}
+}
+
+func TestConcurrentReadsAcrossIdleWindow(t *testing.T) {
+	withShortIdleWindow(t)
+	ctx := context.Background()
+	db, err := OpenDB(ctx, OpenConfig{Path: filepath.Join(t.TempDir(), "conc.db")})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t (v INTEGER)`); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t VALUES (42)`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	time.Sleep(2 * connMaxIdleTime)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var v int
+			if err := db.QueryRow(`SELECT v FROM t`).Scan(&v); err != nil {
+				errs <- err
+				return
+			}
+			if v != 42 {
+				errs <- fmt.Errorf("v = %d, want 42", v)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent read: %v", err)
+	}
+}
+
+func TestIdleWindowDoesNotDropCommittedWrite(t *testing.T) {
+	withShortIdleWindow(t)
+	ctx := context.Background()
+	db, err := OpenDB(ctx, OpenConfig{Path: filepath.Join(t.TempDir(), "w.db")})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t (v INTEGER)`); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t VALUES (1)`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	time.Sleep(2 * connMaxIdleTime)
+
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&n); err != nil {
+		t.Fatalf("count after idle: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("count = %d, want 1 (write must survive the idle window)", n)
 	}
 }

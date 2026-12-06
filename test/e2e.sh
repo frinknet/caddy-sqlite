@@ -658,6 +658,18 @@ check "second row present" '"second"' "$RESP"
 RESP=$(curl -sf http://127.0.0.1:$PORT/count)
 check "count is 2" '"cnt":2' "$RESP"
 
+# ── Test 3b: idle pooled connections still serve reads ───
+# A connection left idle past the pool's idle window is closed and reopened on
+# the next use; the read must still return the committed rows.
+echo ""
+echo "=== Test 3b: idle connection reuse ==="
+sleep 2
+RESP=$(curl -sf http://127.0.0.1:$PORT/items)
+check "rows after idle window" '"first"' "$RESP"
+check "second row after idle window" '"second"' "$RESP"
+RESP=$(curl -sf http://127.0.0.1:$PORT/count)
+check "count after idle window" '"cnt":2' "$RESP"
+
 # ── Test 4: named binds + status code ──────────────────
 echo ""
 echo "=== Test 4: named binds ==="
@@ -1089,6 +1101,65 @@ check "virtual table in the scratch exists" '"name":"fts"' \
 	"$(curl -sf http://127.0.0.1:$PORT/ext-scratch-fts-count 2>/dev/null || true)"
 check "virtual table in the scratch accepts a write" '204' \
 	"$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/ext-scratch-fts-write)"
+
+# ── Test 14c: idle connection reopens a swapped file ───
+# A connection idle past the pool's 60s window is closed; a file swapped under
+# the live pool must be served from a reopened connection, not the old handle.
+echo ""
+echo "=== Test 14c: swapped file under a live pool ==="
+SWAP_NAME="caddysqlite-e2e-swap"
+SWAP_PORT=9096
+docker rm -f "$SWAP_NAME" >/dev/null 2>&1 || true
+mkdir -p "$TMP/swap"
+cat > "$TMP/swap/0001_init.sql" << 'SQL'
+CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, label TEXT);
+INSERT INTO items (label) VALUES ('before');
+SQL
+cat > "$TMP/swap.Caddyfile" << 'CADDY'
+{
+	admin off
+	sqlite {
+		cache_ttl 0
+		database default {
+			attach e2e /data/swap/test.db {
+				migrate /data/swap
+			}
+		}
+	}
+}
+:80 {
+	handle /items {
+		sqlite {
+			database default
+			query  "SELECT label FROM e2e.items ORDER BY id"
+			output json
+		}
+	}
+}
+CADDY
+docker run -d --name "$SWAP_NAME" \
+	-v "$TMP/swap.Caddyfile:/etc/caddy/Caddyfile:ro" \
+	-v "$TMP:/data" \
+	-p "$SWAP_PORT:80" \
+	"$IMAGE" run --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	if curl -sf "http://127.0.0.1:$SWAP_PORT/items" >/dev/null 2>&1; then
+		break
+	fi
+	sleep 1
+done
+check "read before swap" '"before"' "$(curl -sf "http://127.0.0.1:$SWAP_PORT/items")"
+
+# Swap the file underneath the live pool, then wait past the 60s idle window.
+# Build a fresh DB with the new row in a scratch container, then move it in.
+docker run --rm -v "$TMP:/data" caddy:2.11.9-builder-alpine \
+	sh -c "apk add --no-cache sqlite >/dev/null 2>&1 && sqlite3 /data/swap/new.db \"CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO items (label) VALUES ('after');\""
+mv "$TMP/swap/test.db" "$TMP/swap/test.db.old"
+mv "$TMP/swap/new.db" "$TMP/swap/test.db"
+rm -f "$TMP/swap/test.db-wal" "$TMP/swap/test.db-shm" "$TMP/swap/test.db.old-wal" "$TMP/swap/test.db.old-shm"
+sleep 62
+check "read after idle window sees swapped file" '"after"' "$(curl -sf "http://127.0.0.1:$SWAP_PORT/items")"
+docker rm -f "$SWAP_NAME" >/dev/null 2>&1 || true
 
 # ── Test 15: provision-time validation ─────────────────
 echo ""

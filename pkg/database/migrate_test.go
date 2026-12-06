@@ -189,3 +189,21 @@ func TestQualifyScratchLeavesVirtualTableModuleArgument(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyRejectsOwnTransactionControlWithHint(t *testing.T) {
+	db := openMigrationDB(t)
+	ctx := context.Background()
+	fsys := fstest.MapFS{
+		"0001_own_begin.sql": &fstest.MapFile{Data: []byte(
+			`BEGIN;
+			 CREATE TABLE t (id INTEGER);
+			 COMMIT;`)},
+	}
+	err := Apply(ctx, db.SQL(), fsys, ".")
+	if err == nil {
+		t.Fatal("expected a migration with its own BEGIN/COMMIT to fail")
+	}
+	if !strings.Contains(err.Error(), "must not contain its own BEGIN/COMMIT or VACUUM") {
+		t.Fatalf("error %q missing the hint", err)
+	}
+}

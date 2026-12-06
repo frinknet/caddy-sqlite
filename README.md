@@ -89,6 +89,11 @@ what to write: the migration points the target at the scratch schema and leaves
 the module argument alone, so the file path in `USING csv('/srv/report.csv')`
 survives verbatim.
 
+Each migration file runs as one transaction. A file with its own
+`BEGIN`/`COMMIT`, or a statement that cannot run inside a transaction
+(`VACUUM`, some `PRAGMA`), fails with a message naming the file and saying so;
+split such work across files rather than embedding transaction control.
+
 ```sql
 CREATE TABLE IF NOT EXISTS hits (id INTEGER PRIMARY KEY, path TEXT);
 CREATE VIRTUAL TABLE IF NOT EXISTS report USING csv('/srv/report.csv');
@@ -782,10 +787,12 @@ Read-only opens set `mode=ro` and skip WAL/sync/mmap.
 ### Connection pool (set by the module)
 
 One pool **per database**: `SetMaxOpenConns = SetMaxIdleConns = min(NumCPU, 8) * 2 + 1`,
-`SetConnMaxLifetime(0)`. Every connection in that pool carries the database's
+`SetConnMaxLifetime(0)`, `SetConnMaxIdleTime(60s)`. Every connection in that pool carries the database's
 schemas, established when the connection is created (SQLite's `ATTACH` is
 per-connection state), which costs roughly 50-135 µs per attached file once per
-connection and nothing per query. Two databases have two pools, so their
+connection and nothing per query. The idle bound closes a connection left idle
+past 60s, so a file swapped or restored under a live pool is reopened on next
+use rather than served from a stale handle. Two databases have two pools, so their
 connections, page caches and WAL snapshots are independent.
 
 ### Per-database knobs

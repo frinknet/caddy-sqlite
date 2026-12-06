@@ -93,7 +93,7 @@ func applyWith(ctx context.Context, query func(string, ...any) error, exec func(
 		}
 		if err := exec(string(body)); err != nil {
 			exec("ROLLBACK")
-			return fmt.Errorf("migrate %s: %w", m.name, err)
+			return fmt.Errorf("migrate %s: %w (a migration runs as one transaction; it must not contain its own BEGIN/COMMIT or VACUUM)", m.name, err)
 		}
 		if err := exec(fmt.Sprintf("PRAGMA user_version = %d", m.version)); err != nil {
 			exec("ROLLBACK")

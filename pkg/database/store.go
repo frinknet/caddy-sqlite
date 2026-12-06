@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"runtime"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -17,6 +18,11 @@ type OpenConfig struct {
 	ReadOnly bool
 	Attach   []Attach
 }
+
+// connMaxIdleTime bounds how long an idle pooled connection is kept. A file
+// swapped or restored under a live pool would otherwise keep the old handle
+// until the process reloads. It is a var so tests can shorten it.
+var connMaxIdleTime = 60 * time.Second
 
 // Attach describes a database file mounted into every connection of a pool
 // under Schema. ReadOnly mounts it with mode=ro, so writes to that schema fail
@@ -55,6 +61,7 @@ func OpenDB(ctx context.Context, cfg OpenConfig) (*sql.DB, error) {
 	db.SetMaxOpenConns(n)
 	db.SetMaxIdleConns(n)
 	db.SetConnMaxLifetime(0)
+	db.SetConnMaxIdleTime(connMaxIdleTime)
 
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
