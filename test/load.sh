@@ -69,12 +69,11 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 }
 
 :80 {
-	# Cached single-row read: a tiny response so the LRU hit path, not JSON
-	# encoding of a large result set, is what the throughput measures.
+	# 100 cached rows: exercises the LRU hit path once warm.
 	route /read {
 		sqlite {
 			database load
-			query  "SELECT id, label FROM load.items WHERE id = 1"
+			query  "SELECT id, label FROM load.items ORDER BY id"
 			output json
 		}
 	}
