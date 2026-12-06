@@ -56,7 +56,7 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 	sqlite {
 		batch_size    128
 		batch_timeout 1ms
-		cache_ttl     5s
+		cache_ttl     60s
 		cache_max     1000
 		timeout       30s
 
@@ -69,11 +69,12 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 }
 
 :80 {
-	# 100 cached rows: exercises the LRU hit path once warm.
+	# Cached single-row read: a tiny response so the LRU hit path, not JSON
+	# encoding of a large result set, is what the throughput measures.
 	route /read {
 		sqlite {
 			database load
-			query  "SELECT id, label FROM load.items ORDER BY id"
+			query  "SELECT id, label FROM load.items WHERE id = 1"
 			output json
 		}
 	}
@@ -140,6 +141,8 @@ func main() {
 	}
 	workers := envInt("LOAD_WORKERS", 50)
 	dur := time.Duration(envInt("LOAD_DURATION", 5)) * time.Second
+	warmup := time.Duration(envInt("LOAD_WARMUP", 1)) * time.Second
+	trials := envInt("LOAD_TRIALS", 3)
 	method := os.Getenv("LOAD_METHOD")
 	if method == "" {
 		method = "GET"
@@ -152,52 +155,80 @@ func main() {
 	}
 	client := &http.Client{Transport: tr, Timeout: 20 * time.Second}
 
-	var ok, fail int64
-	lat := make([][]time.Duration, workers)
-	start := time.Now()
-	deadline := start.Add(dur)
-
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for time.Now().Before(deadline) {
-				var rdr io.Reader
-				if len(body) > 0 {
-					rdr = bytes.NewReader(body)
+	// runOnce drives workers for one window and returns ok, fail and per-worker
+	// latencies. The caller decides whether the window counts.
+	runOnce := func(d time.Duration) (int64, int64, [][]time.Duration) {
+		var ok, fail int64
+		lat := make([][]time.Duration, workers)
+		deadline := time.Now().Add(d)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for time.Now().Before(deadline) {
+					var rdr io.Reader
+					if len(body) > 0 {
+						rdr = bytes.NewReader(body)
+					}
+					req, err := http.NewRequest(method, target, rdr)
+					if err != nil {
+						atomic.AddInt64(&fail, 1)
+						continue
+					}
+					if len(body) > 0 {
+						req.Header.Set("Content-Type", "application/json")
+					}
+					t0 := time.Now()
+					resp, err := client.Do(req)
+					if err != nil {
+						atomic.AddInt64(&fail, 1)
+						continue
+					}
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					lat[w] = append(lat[w], time.Since(t0))
+					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						atomic.AddInt64(&ok, 1)
+					} else {
+						atomic.AddInt64(&fail, 1)
+					}
 				}
-				req, err := http.NewRequest(method, target, rdr)
-				if err != nil {
-					atomic.AddInt64(&fail, 1)
-					continue
-				}
-				if len(body) > 0 {
-					req.Header.Set("Content-Type", "application/json")
-				}
-				t0 := time.Now()
-				resp, err := client.Do(req)
-				if err != nil {
-					atomic.AddInt64(&fail, 1)
-					continue
-				}
-				io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
-				lat[w] = append(lat[w], time.Since(t0))
-				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-					atomic.AddInt64(&ok, 1)
-				} else {
-					atomic.AddInt64(&fail, 1)
-				}
-			}
-		}(w)
+			}(w)
+		}
+		wg.Wait()
+		return ok, fail, lat
 	}
-	wg.Wait()
-	elapsed := time.Since(start)
 
-	all := make([]time.Duration, 0, ok)
-	for _, s := range lat {
-		all = append(all, s...)
+	// Warm up connections and the cache so the first measured trial is not
+	// skewed by cold-start setup. The result is discarded.
+	if warmup > 0 {
+		runOnce(warmup)
+	}
+
+	// Measure several back-to-back trials and report the median throughput, so
+	// a single noisy window (host CPU, thermal) does not decide the number.
+	rates := make([]float64, 0, trials)
+	all := make([]time.Duration, 0, workers*trials*64)
+	var totalOK, totalFail int64
+	for t := 0; t < trials; t++ {
+		start := time.Now()
+		ok, fail, lat := runOnce(dur)
+		elapsed := time.Since(start)
+		totalOK += ok
+		totalFail += fail
+		if elapsed > 0 {
+			rates = append(rates, float64(ok)/elapsed.Seconds())
+		}
+		for _, s := range lat {
+			all = append(all, s...)
+		}
+	}
+
+	sort.Float64s(rates)
+	median := 0.0
+	if len(rates) > 0 {
+		median = rates[len(rates)/2]
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
 	pct := func(p float64) string {
@@ -208,20 +239,16 @@ func main() {
 		return fmt.Sprintf("%.2fms", float64(all[i].Microseconds())/1000.0)
 	}
 
-	total := ok + fail
-	rate := 0.0
-	if elapsed > 0 {
-		rate = float64(ok) / elapsed.Seconds()
-	}
+	total := totalOK + totalFail
 	errPct := 0.0
 	if total > 0 {
-		errPct = 100 * float64(fail) / float64(total)
+		errPct = 100 * float64(totalFail) / float64(total)
 	}
-	fmt.Printf("  target=%s method=%s workers=%d duration=%s\n", target, method, workers, dur)
-	fmt.Printf("  requests=%d ok=%d fail=%d (%.1f%% errors)\n", total, ok, fail, errPct)
-	fmt.Printf("  throughput=%.0f req/s\n", rate)
+	fmt.Printf("  target=%s method=%s workers=%d duration=%s trials=%d warmup=%s\n", target, method, workers, dur, trials, warmup)
+	fmt.Printf("  requests=%d ok=%d fail=%d (%.1f%% errors)\n", total, totalOK, totalFail, errPct)
+	fmt.Printf("  throughput median=%.0f req/s (min=%.0f max=%.0f) across %d trials\n", median, rates[0], rates[len(rates)-1], len(rates))
 	fmt.Printf("  latency p50=%s p90=%s p95=%s p99=%s\n", pct(0.50), pct(0.90), pct(0.95), pct(0.99))
-	if ok == 0 {
+	if totalOK == 0 {
 		os.Exit(1)
 	}
 }
@@ -267,6 +294,9 @@ run_load() {
 		-e LOAD_BODY="$_body" \
 		-e LOAD_DURATION="$DURATION" \
 		-e LOAD_WORKERS="$WORKERS" \
+		-e LOAD_TRIALS="${LOAD_TRIALS:-3}" \
+		-e LOAD_WARMUP="${LOAD_WARMUP:-1}" \
+		-e GOMAXPROCS="${LOAD_GOMAXPROCS:-4}" \
 		-w /work "$BUILDER" \
 		go run .
 }
