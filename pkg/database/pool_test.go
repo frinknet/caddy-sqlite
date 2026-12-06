@@ -196,6 +196,45 @@ func TestScanRowsNormalizesValues(t *testing.T) {
 	}
 }
 
+func TestScanRowsAvoidsTextCopy(t *testing.T) {
+	_, db := newPoolDB(t, Profile{})
+	if _, err := db.SQL().Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)`); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	const n = 200
+	for i := 0; i < n; i++ {
+		if _, err := db.SQL().Exec(`INSERT INTO t (v) VALUES (?)`, []byte("payload")); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+
+	rows, err := db.QueryDirect(context.Background(), `SELECT v FROM t`, nil)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(rows) != n {
+		t.Fatalf("rows = %d, want %d", len(rows), n)
+	}
+	for i, row := range rows {
+		if row["v"] != "payload" {
+			t.Fatalf("row %d v = %#v, want \"payload\"", i, row["v"])
+		}
+	}
+
+	// A blob column must not allocate a string per row: the []byte the driver
+	// hands back is returned as a string without copying. The only per-row
+	// allocation left is the result map (which allocates a few buckets each),
+	// so the bound stays well under one string copy per row on top of the map.
+	allocs := testing.AllocsPerRun(3, func() {
+		if _, err := db.QueryDirect(context.Background(), `SELECT v FROM t`, nil); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+	})
+	if allocs > 7.5*float64(n) {
+		t.Fatalf("allocs = %.0f, want < %.0f (map buckets only, no per-row string copy)", allocs, 7.5*float64(n))
+	}
+}
+
 func TestNamedBindsSurviveTheBatcher(t *testing.T) {
 	_, db := newPoolDB(t, Profile{BatchSize: 4, BatchTimeout: 10 * time.Millisecond, CacheTTL: time.Minute, CacheMax: 8})
 	if _, err := db.SQL().Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)`); err != nil {

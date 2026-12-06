@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sync/singleflight"
 
@@ -189,7 +190,7 @@ func ScanRows(rows *sql.Rows) ([]map[string]any, error) {
 		row := make(map[string]any, n)
 		for i, c := range cols {
 			if b, ok := vals[i].([]byte); ok {
-				row[c] = string(b)
+				row[c] = unsafeBytesToString(b)
 			} else {
 				row[c] = vals[i]
 			}
@@ -197,4 +198,15 @@ func ScanRows(rows *sql.Rows) ([]map[string]any, error) {
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// unsafeBytesToString returns b as a string without copying. The driver
+// allocates a fresh byte slice for every column of every row, so the bytes
+// are never reused or mutated after Scan returns. This removes the per-row
+// []byte->string copy and its allocation on text-heavy reads.
+func unsafeBytesToString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
 }
