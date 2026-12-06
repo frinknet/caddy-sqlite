@@ -270,23 +270,18 @@ func (m *SQLite) writeSchema() (string, error) {
 	return schema, nil
 }
 
-// checkSiteSchemas rejects SQL that names a schema this site does not declare,
-// with the site that does declare it in the message. Without this the failure
-// would arrive per request as SQLite's "no such table".
+// checkSiteSchemas rejects SQL that names a schema this site does not declare.
+// Without this the failure would arrive per request as SQLite's "no such table".
 // The scan behind Schemas cannot tell a schema from a table alias (`i.id`), so
-// only a name that some cluster actually declares is treated as a schema
-// reference. An alias is simply not declared anywhere and is ignored.
+// only a name some cluster declares is treated as a schema reference. An alias
+// is simply not declared anywhere and is ignored.
 func (m *SQLite) checkSiteSchemas() error {
 	for _, name := range database.Schemas(m.Query) {
 		if _, ok := m.site.CanonicalSchema(name); ok {
 			continue
 		}
-		owner, ok := m.engine.Owner(name)
-		if !ok {
-			continue
-		}
-		if owner != m.site {
-			return fmt.Errorf("sqlite: %q belongs to another database (%q); name it with `database %s` or query only this database's schemas", name, owner.name, owner.name)
+		if m.engine.byName[name] {
+			return fmt.Errorf("sqlite: schema %q is not declared by this database; declare it with `database %s { attach %s <file> }` in this site or the global block", name, name, name)
 		}
 	}
 	return nil

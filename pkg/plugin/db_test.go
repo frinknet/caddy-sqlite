@@ -289,8 +289,7 @@ func TestParseGlobalRejections(t *testing.T) {
 	}
 }
 
-func TestParseGlobalExpandsEnvInPaths(t *testing.T) {
-	t.Setenv("CADDYSQLITE_TEST_DB", "/tmp/from-env.db")
+func TestParseGlobalKeepsPlaceholderLiteral(t *testing.T) {
 	_, err := parseGlobal(t, `sqlite {
 	database main {
 		attach app {env.CADDYSQLITE_TEST_DB}
@@ -304,19 +303,21 @@ func TestParseGlobalExpandsEnvInPaths(t *testing.T) {
 		t.Fatalf("databases = %+v", decls)
 	}
 	if decls[0].dbs[0].Path != "{env.CADDYSQLITE_TEST_DB}" {
-		t.Fatalf("path = %q, want the placeholder kept until provision", decls[0].dbs[0].Path)
+		t.Fatalf("path = %q, want the plugin to keep it literal (Caddy expands {$VAR})", decls[0].dbs[0].Path)
 	}
 }
 
-func TestExpandEnvRejectsMissingVariable(t *testing.T) {
-	if _, err := expandEnv("db/{env.CADDYSQLITE_DEFINITELY_UNSET}.db"); err == nil {
-		t.Fatal("expected a missing variable to be an error")
-	} else if !strings.Contains(err.Error(), "CADDYSQLITE_DEFINITELY_UNSET") {
-		t.Fatalf("error should name the variable: %v", err)
+func TestOpenSiteRejectsEmptyPath(t *testing.T) {
+	defaults := EngineConfig{BatchSize: 8, BatchTimeout: time.Millisecond, CacheTTL: time.Minute, CacheMax: 64}
+	engine := &Engine{
+		engine:   defaults,
+		log:      zap.NewNop(),
+		clusters: map[string]*clusterRuntime{},
+		byName:   map[string]bool{},
 	}
-
-	if got, err := expandEnv("literal.db"); err != nil || got != "literal.db" {
-		t.Fatalf("literal = %q, %v", got, err)
+	_, err := engine.openSite(context.Background(), "empty", defaults, []*AttachConfig{{Name: "app", Path: ""}}, nil)
+	if err == nil || !strings.Contains(err.Error(), "path is empty") {
+		t.Fatalf("err = %v, want a path-is-empty error", err)
 	}
 }
 
@@ -550,7 +551,7 @@ func TestClustersAreIsolated(t *testing.T) {
 		engine:   defaults,
 		log:      zap.NewNop(),
 		clusters: map[string]*clusterRuntime{},
-		byName:   map[string]*clusterRuntime{},
+		byName:   map[string]bool{},
 	}
 	shop, err := engine.openSite(context.Background(), "alpha", defaults, []*AttachConfig{{Name: "shop", Path: shopPath}}, nil)
 	if err != nil {
@@ -561,7 +562,7 @@ func TestClustersAreIsolated(t *testing.T) {
 		t.Fatalf("open beta: %v", err)
 	}
 	engine.clusters["alpha"], engine.clusters["beta"] = shop, orders
-	engine.byName["shop"], engine.byName["orders"] = shop, orders
+	engine.byName["shop"], engine.byName["orders"] = true, true
 	t.Cleanup(func() { engine.cleanup() })
 
 	if got, err := engine.Cluster("alpha"); err != nil || got != shop {
@@ -583,8 +584,78 @@ func TestClustersAreIsolated(t *testing.T) {
 	if _, err := orders.Cluster().QueryDirect(context.Background(), `SELECT id FROM shop.t`, nil); err == nil {
 		t.Fatal("a cluster must not see another cluster's schema")
 	}
-	if owner, ok := engine.Owner("shop"); !ok || owner != shop {
-		t.Fatal("shop must be owned by the alpha cluster")
+	if !engine.byName["shop"] {
+		t.Fatal("shop must be recorded as a declared schema")
+	}
+}
+
+// Two clusters may declare the same schema name: each has its own pool and
+// attaches its own file, so the name is only resolved inside its own cluster.
+func TestSameSchemaNameAcrossClusters(t *testing.T) {
+	defaults := EngineConfig{BatchSize: 8, BatchTimeout: time.Millisecond, CacheTTL: time.Minute, CacheMax: 64}
+	engine := &Engine{
+		engine:   defaults,
+		log:      zap.NewNop(),
+		clusters: map[string]*clusterRuntime{},
+		byName:   map[string]bool{},
+	}
+	open := func(name, path string) *clusterRuntime {
+		r, err := engine.openSite(context.Background(), name, defaults, []*AttachConfig{{Name: "core", Path: path}}, nil)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		return r
+	}
+	one := open("one", filepath.Join(t.TempDir(), "one.db"))
+	two := open("two", filepath.Join(t.TempDir(), "two.db"))
+	engine.clusters["one"], engine.clusters["two"] = one, two
+	engine.byName["core"] = true
+	t.Cleanup(func() { engine.cleanup() })
+
+	if one == two {
+		t.Fatal("each cluster must get its own runtime")
+	}
+	if !engine.byName["core"] {
+		t.Fatal("a shared schema name must still be recorded as declared")
+	}
+}
+
+// Provision accepts two clusters that declare the same schema name: each cluster
+// attaches its own file, so the name never collides at runtime.
+func TestProvisionSameSchemaAcrossClusters(t *testing.T) {
+	takeClusters()
+	pendingMu.Lock()
+	pending = nil
+	pendingMu.Unlock()
+
+	dir := t.TempDir()
+	defaults := EngineConfig{BatchSize: 8, BatchTimeout: time.Millisecond, CacheTTL: time.Minute, CacheMax: 64}
+	recordCluster(&clusterDecl{
+		name:     "alpha",
+		defaults: defaults,
+		dbs:      []*AttachConfig{{Name: "core", Path: filepath.Join(dir, "alpha.db")}},
+	})
+	recordCluster(&clusterDecl{
+		name:     "beta",
+		defaults: defaults,
+		dbs:      []*AttachConfig{{Name: "core", Path: filepath.Join(dir, "beta.db")}},
+	})
+
+	m := new(Engine)
+	ctx := caddy.Context{Context: context.Background()}
+	if err := m.Provision(ctx); err != nil {
+		t.Fatalf("two clusters sharing a schema name must provision: %v", err)
+	}
+	t.Cleanup(m.cleanup)
+
+	if !m.byName["core"] {
+		t.Fatal("the shared schema name must be recorded as declared")
+	}
+	if m.clusters["alpha"] == nil || m.clusters["beta"] == nil {
+		t.Fatalf("both clusters must be provisioned: %+v", m.clusters)
+	}
+	if m.clusters["alpha"] == m.clusters["beta"] {
+		t.Fatal("each cluster must get its own runtime")
 	}
 }
 
@@ -595,7 +666,7 @@ func TestHandlerRejectsAnotherClustersSchema(t *testing.T) {
 
 	m := &SQLite{Query: `SELECT body FROM app.notes`, engine: engine, site: other, log: zap.NewNop()}
 	err := m.checkSiteSchemas()
-	if err == nil || !strings.Contains(err.Error(), "another database") {
+	if err == nil || !strings.Contains(err.Error(), "not declared by this database") {
 		t.Fatalf("expected a cross-cluster error, got %v", err)
 	}
 
@@ -609,6 +680,20 @@ func TestHandlerRejectsAnotherClustersSchema(t *testing.T) {
 	m = &SQLite{Query: `SELECT i.body FROM app.notes i`, engine: engine, site: engine.testSite(), log: zap.NewNop()}
 	if err := m.checkSiteSchemas(); err != nil {
 		t.Fatalf("an alias must not be treated as a schema: %v", err)
+	}
+}
+
+// A route may use a schema its own cluster declares even when another cluster
+// declares a schema with the same name: the name resolves inside its own pool.
+func TestHandlerAllowsSharedSchemaNameInOwnCluster(t *testing.T) {
+	engine := newTestEngine(t, testProfile())
+	other := &clusterRuntime{name: "other", dbs: []*AttachConfig{{Name: "app", Path: "/tmp/other.db"}}}
+	engine.clusters["other"] = other
+	engine.byName["app"] = true
+
+	m := &SQLite{Query: `SELECT body FROM app.notes`, engine: engine, site: engine.testSite(), log: zap.NewNop()}
+	if err := m.checkSiteSchemas(); err != nil {
+		t.Fatalf("a schema the route's own cluster declares must be allowed: %v", err)
 	}
 }
 

@@ -223,9 +223,11 @@ database is visible to every query in that database.
 `app`, and `TEMP.hits` reaches the scratch schema. A name that matches no
 declaration is a config error, as is a write to a `readonly` one.
 
-**Path resolution:** `<file>` is literal. `{env.X}` placeholders resolve from the
-process environment at provision; a missing variable is a hard error at
-`caddy validate`.
+**Path resolution:** `<file>` is literal. Environment variables use Caddy's own
+`{$VAR}` syntax (with `{$VAR:default}` for a fallback), expanded by the Caddyfile
+adapter before the config is parsed; an unset variable with no default expands to
+an empty string. Other `{...}` tokens (for example `{host}`) are **not** expanded:
+the file is opened once at provision, when there is no request and no per-site host.
 
 **Aliases:** two `db` blocks pointing at the same file are an error — no
 accidental double-pooling.
@@ -947,7 +949,9 @@ example.com {
 - A `database` block is one `database.Cluster`: one pool, one cache, one optional
   `temp` attach. Two blocks with the same name merge into one cluster, which is
   how two sites share a database; a schema name declared twice inside one cluster
-  is a provision error.
+  is a provision error. The same schema name may appear in different clusters:
+  each cluster attaches its own files, so the name resolves only inside the
+  cluster a route provisioned against.
 - `test/unit.sh` runs `gofmt`, `go vet` and the unit tests in the builder image;
   it never touches a host Go toolchain.
 - `test/e2e.sh` runs the built image and exercises every endpoint, output format,

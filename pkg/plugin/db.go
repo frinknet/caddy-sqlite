@@ -386,7 +386,11 @@ type Engine struct {
 	clusters map[string]*clusterRuntime
 	order    []*clusterRuntime
 	fallback *clusterRuntime
-	byName   map[string]*clusterRuntime
+	// byName is the set of schema names declared anywhere in the config. It is
+	// not a routing table: each cluster attaches its own files, so a name is
+	// only ever resolved inside the cluster a handler provisioned against. The
+	// set exists so a dotted name in SQL can be told from a table alias.
+	byName map[string]bool
 }
 
 // clusterRuntime is one cluster: its pool, cache and scheduled work.
@@ -436,7 +440,7 @@ func (m *Engine) Provision(ctx caddy.Context) error {
 	// one cache and one scratch. The first declaration fixes the defaults, and
 	// a conflicting database declaration is an error below.
 	m.clusters = map[string]*clusterRuntime{}
-	m.byName = map[string]*clusterRuntime{}
+	m.byName = map[string]bool{}
 	grouped := map[string]*clusterDecl{}
 	var groupOrder []string
 	for _, decl := range clusters {
@@ -477,14 +481,13 @@ func (m *Engine) Provision(ctx caddy.Context) error {
 
 	// openSite already registered every runtime in m.order, so a failure part
 	// way through still closes the pools opened so far.
+	// A schema name may repeat across clusters: each cluster has its own pool
+	// and attaches its own files, so two sites can both call a file `core`.
+	// The set only records that the name is a schema somewhere, which is what
+	// tells a schema reference from a table alias.
 	for _, r := range m.clusters {
 		for _, cfg := range r.dbs {
-			if prev, ok := m.byName[cfg.Name]; ok && prev != r {
-				m.cleanup()
-				return fmt.Errorf("sqlite: schema %q is declared by databases %q and %q; a schema name must belong to one database",
-					cfg.Name, prev.name, r.name)
-			}
-			m.byName[cfg.Name] = r
+			m.byName[cfg.Name] = true
 		}
 	}
 	sort.Slice(m.order, func(i, j int) bool { return m.order[i].name < m.order[j].name })
@@ -511,14 +514,9 @@ func (m *Engine) openSite(ctx context.Context, name string, defaults EngineConfi
 		}
 		seenPath[cfg.Path] = cfg.Name
 
-		path, err := expandEnv(cfg.Path)
-		if err != nil {
-			return nil, fmt.Errorf("db %q: %w", cfg.Name, err)
+		if cfg.Path == "" {
+			return nil, fmt.Errorf("db %q: path is empty", cfg.Name)
 		}
-		if path == "" {
-			return nil, fmt.Errorf("db %q: path resolved empty", cfg.Name)
-		}
-		cfg.Path = path
 
 		if cfg.MigrateDir != "" {
 			if err := m.migrate(ctx, cfg); err != nil {
@@ -527,7 +525,7 @@ func (m *Engine) openSite(ctx context.Context, name string, defaults EngineConfi
 		}
 		attaches = append(attaches, database.Attach{
 			Schema:   cfg.Name,
-			Path:     path,
+			Path:     cfg.Path,
 			ReadOnly: cfg.ReadOnly,
 		})
 		if !cfg.ReadOnly {
@@ -718,12 +716,6 @@ func (m *Engine) clusterNames() string {
 	return strings.Join(names, ", ")
 }
 
-// Owner names the site whose cluster carries a schema, for error messages.
-func (m *Engine) Owner(name string) (*clusterRuntime, bool) {
-	r, ok := m.byName[name]
-	return r, ok
-}
-
 // CanonicalSchema resolves a schema name to the declared spelling within one
 // site's runtime, matching the way SQLite compares schema names:
 // case-insensitively. The scratch schema is always available, whatever its case.
@@ -808,26 +800,6 @@ func runOptimize(stop chan struct{}, db *sql.DB, every time.Duration, log *zap.L
 			}
 		}
 	}
-}
-
-var envRe = regexp.MustCompile(`\{env\.([A-Za-z_][A-Za-z0-9_]*)\}`)
-
-func expandEnv(s string) (string, error) {
-	var missing string
-	out := envRe.ReplaceAllStringFunc(s, func(m string) string {
-		name := m[5 : len(m)-1]
-		if v, ok := os.LookupEnv(name); ok {
-			return v
-		}
-		if missing == "" {
-			missing = name
-		}
-		return m
-	})
-	if missing != "" {
-		return "", fmt.Errorf("environment variable %q is not set", missing)
-	}
-	return out, nil
 }
 
 var (

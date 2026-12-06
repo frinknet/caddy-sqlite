@@ -778,9 +778,10 @@ http://site-b.localhost:8082 {
 CADDY
 RESP=$(docker run --rm -v "$TMP:/data" -v "$TMP/Caddyfile.cross:/etc/caddy/Caddyfile:ro" "$IMAGE" \
 	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
-check "a route cannot query another database's schema" 'belongs to another database' "$RESP"
+check "a route cannot query another database's schema" 'not declared by this database' "$RESP"
 
-# One schema name across two databases is a startup error.
+# The same schema name in two databases is allowed: each cluster attaches its
+# own file, so the name resolves only inside its own cluster.
 cat > "$TMP/Caddyfile.dup" << 'CADDY'
 {
 	admin off
@@ -809,7 +810,7 @@ http://site-b.localhost:8082 {
 CADDY
 RESP=$(docker run --rm -v "$TMP:/data" -v "$TMP/Caddyfile.dup:/etc/caddy/Caddyfile:ro" "$IMAGE" \
 	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
-check "a schema may belong to only one database" 'must belong to one database' "$RESP"
+check "a schema name may repeat across databases" 'Valid configuration' "$RESP"
 
 # Two sites may share a database name: the schemas join one pool.
 cat > "$TMP/Caddyfile.shared" << 'CADDY'
@@ -1270,12 +1271,12 @@ cat > "$TMP/neg-use.Caddyfile" << 'CADDY'
 }
 CADDY
 
-cat > "$TMP/neg-env.Caddyfile" << 'CADDY'
+cat > "$TMP/pos-env-var.Caddyfile" << 'CADDY'
 {
 	admin off
 	sqlite {
 		database default {
-			attach envtest /data/{env.CADDYSQLITE_E2E_UNSET}.db
+			attach envtest /data/{$CADDYSQLITE_E2E_DB}.db
 		}
 	}
 }
@@ -1330,7 +1331,9 @@ neg "readonly + backup fails" "$TMP/neg-readonly-backup.Caddyfile" 'cannot be us
 neg "use is gone" "$TMP/neg-use.Caddyfile" 'unknown option'
 neg "placeholder with no bind fails" "$TMP/neg-bind-missing.Caddyfile" 'no bind declares it'
 neg "unused bind fails" "$TMP/neg-bind-unused.Caddyfile" 'never used by the sql'
-neg "missing env var fails" "$TMP/neg-env.Caddyfile" 'CADDYSQLITE_E2E_UNSET'
+RESP=$(docker run --rm -e CADDYSQLITE_E2E_DB=envtest -v "$TMP/pos-env-var.Caddyfile:/etc/caddy/Caddyfile:ro" -v "$TMP:/data" "$IMAGE" \
+	validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true)
+check "attach path expands {\$VAR} at parse" 'Valid configuration' "$RESP"
 neg "unsupported backup method fails" "$TMP/neg-method.Caddyfile" 'unsupported method'
 neg "continue with output fails" "$TMP/neg-continue-output.Caddyfile" 'cannot be combined with output'
 

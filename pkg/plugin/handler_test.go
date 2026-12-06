@@ -75,12 +75,12 @@ func newTestEngine(t *testing.T, profile database.Profile) *Engine {
 		log:      zap.NewNop(),
 		clusters: map[string]*clusterRuntime{defaultCluster: runtime},
 		fallback: runtime,
-		byName:   map[string]*clusterRuntime{},
+		byName:   map[string]bool{},
 	}
 	m.order = append(m.order, runtime)
 	for _, cfg := range dbs {
 		if cfg.Name != database.ScratchSchema {
-			m.byName[cfg.Name] = runtime
+			m.byName[cfg.Name] = true
 		}
 	}
 	return m
@@ -863,7 +863,7 @@ func newBenchEngine(b *testing.B) *Engine {
 	runtime := &clusterRuntime{name: defaultCluster, dbs: []*AttachConfig{{Name: "app", Path: path}}, cluster: cluster}
 	m := &Engine{engine: EngineConfig{BatchSize: 128, BatchTimeout: time.Millisecond, CacheTTL: time.Minute, CacheMax: 64},
 		log: zap.NewNop(), clusters: map[string]*clusterRuntime{defaultCluster: runtime}, fallback: runtime,
-		byName: map[string]*clusterRuntime{"app": runtime}}
+		byName: map[string]bool{"app": true}}
 	m.order = append(m.order, runtime)
 	return m
 }
