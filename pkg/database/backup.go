@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -81,11 +82,18 @@ func (s *BackupScheduler) run() {
 // retain. It runs on its own connection so a busy pool cannot starve it.
 func (s *BackupScheduler) RunOnce(ctx context.Context) error {
 	name := s.backupName()
-	base := filepath.Join(s.cfg.Dir, fmt.Sprintf("%s-%s", name, time.Now().Format("20060102-150405.000")))
+	fsys, fsDir, err := ResolvePath(s.cfg.Dir)
+	if err != nil {
+		return err
+	}
+	base := filepath.Join(fsDir, fmt.Sprintf("%s-%s", name, time.Now().Format("20060102-150405.000")))
 	file := base + ".db"
 	for n := 1; ; n++ {
-		if _, err := os.Stat(file); os.IsNotExist(err) {
+		if _, err := fs.Stat(fsys, file); os.IsNotExist(err) {
 			break
+		}
+		if err != nil {
+			return fmt.Errorf("backup: stat %q: %w", file, err)
 		}
 		if n > 1000 {
 			return fmt.Errorf("backup: no unused filename near %q", base)
@@ -102,7 +110,7 @@ func (s *BackupScheduler) RunOnce(ctx context.Context) error {
 	if _, err := conn.ExecContext(ctx, "VACUUM INTO ?", file); err != nil {
 		return fmt.Errorf("backup: vacuum into %q: %w", file, err)
 	}
-	s.prune(name)
+	s.prune(fsys, fsDir, name)
 	return nil
 }
 
@@ -113,11 +121,11 @@ func (s *BackupScheduler) backupName() string {
 	return s.cfg.Name
 }
 
-func (s *BackupScheduler) prune(name string) {
+func (s *BackupScheduler) prune(fsys fs.FS, fsDir, name string) {
 	if s.cfg.Retain <= 0 {
 		return
 	}
-	entries, err := os.ReadDir(s.cfg.Dir)
+	entries, err := fs.ReadDir(fsys, fsDir)
 	if err != nil {
 		return
 	}
@@ -134,7 +142,7 @@ func (s *BackupScheduler) prune(name string) {
 		if err != nil {
 			continue
 		}
-		files = append(files, backupFile{filepath.Join(s.cfg.Dir, e.Name()), info.ModTime()})
+		files = append(files, backupFile{filepath.Join(fsDir, e.Name()), info.ModTime()})
 	}
 	if len(files) <= s.cfg.Retain {
 		return

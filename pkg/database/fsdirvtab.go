@@ -2,11 +2,56 @@ package database
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/caddyserver/caddy/v2"
 	"modernc.org/sqlite/vtab"
 )
+
+// fileSystems is the Caddy filesystem registry, set once during Engine
+// provisioning. Virtual table modules resolve <fsname>:path through it.
+var fileSystems caddy.FileSystems
+
+// SetFileSystems registers the Caddy filesystem registry so virtual table
+// modules can resolve <fsname>:path references. Called once during provision.
+func SetFileSystems(fsys caddy.FileSystems) {
+	fileSystems = fsys
+}
+
+// ResolvePath splits an optional <fsname>: prefix from a path and returns the
+// corresponding fs.FS. Unprefixed paths use the default filesystem (the OS fs).
+func ResolvePath(path string) (fs.FS, string, error) {
+	var fsys fs.FS
+	name := path
+	if i := strings.Index(path, ":"); i >= 0 {
+		fsname := path[:i]
+		if fileSystems != nil {
+			if f, ok := fileSystems.Get(fsname); ok {
+				fsys = f
+				name = path[i+1:]
+			}
+		}
+	}
+	if fsys == nil {
+		if fileSystems != nil {
+			fsys = fileSystems.Default()
+		} else {
+			fsys = osFS{}
+		}
+	}
+	return fsys, name, nil
+}
+
+// osFS is a read-only fs.FS backed by the local OS filesystem, used as the
+// fallback when the Caddy filesystem registry is not yet registered (tests).
+type osFS struct{}
+
+func (osFS) Open(name string) (fs.File, error)          { return os.Open(name) }
+func (osFS) Stat(name string) (fs.FileInfo, error)      { return os.Stat(name) }
+func (osFS) ReadDir(name string) ([]fs.DirEntry, error) { return os.ReadDir(name) }
 
 // The fsdir module lists a directory as a table. The path is fixed when the
 // table is created, so a directory that is stable for the life of the database
@@ -34,7 +79,11 @@ func (fsdirModule) Connect(ctx vtab.Context, args []string) (vtab.Table, error) 
 	if err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(path)
+	fsys, fsPath, err := ResolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := fs.ReadDir(fsys, fsPath)
 	if err != nil {
 		return nil, fmt.Errorf("fsdir: %w", err)
 	}
@@ -42,12 +91,13 @@ func (fsdirModule) Connect(ctx vtab.Context, args []string) (vtab.Table, error) 
 		"CREATE TABLE x(name TEXT, path TEXT, size INTEGER, mtime INTEGER, is_dir INTEGER)"); err != nil {
 		return nil, err
 	}
-	return &fsdirTable{path: path, entries: entries}, nil
+	return &fsdirTable{path: fsPath, entries: entries, fsys: fsys}, nil
 }
 
 type fsdirTable struct {
 	path    string
-	entries []os.DirEntry
+	entries []fs.DirEntry
+	fsys    fs.FS
 }
 
 func (t *fsdirTable) BestIndex(*vtab.IndexInfo) error { return nil }

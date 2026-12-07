@@ -4,7 +4,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
-	"os"
+	"io/fs"
 	"strings"
 
 	"modernc.org/sqlite/vtab"
@@ -105,7 +105,11 @@ func unquoteSQL(s string) string {
 }
 
 func csvHeader(path string) ([]string, error) {
-	f, err := os.Open(path)
+	fsys, fsPath, err := ResolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+	f, err := fsys.Open(fsPath)
 	if err != nil {
 		return nil, fmt.Errorf("csv: %w", err)
 	}
@@ -142,7 +146,11 @@ type csvTable struct {
 func (t *csvTable) BestIndex(*vtab.IndexInfo) error { return nil }
 
 func (t *csvTable) Open() (vtab.Cursor, error) {
-	f, err := os.Open(t.path)
+	fsys, fsPath, err := ResolvePath(t.path)
+	if err != nil {
+		return nil, err
+	}
+	f, err := fsys.Open(fsPath)
 	if err != nil {
 		return nil, fmt.Errorf("csv: %w", err)
 	}
@@ -161,7 +169,7 @@ func (t *csvTable) Destroy() error    { return nil }
 
 type csvCursor struct {
 	r    *csv.Reader
-	f    *os.File
+	f    fs.File
 	rows []string
 	pos  int
 }

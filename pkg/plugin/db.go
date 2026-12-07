@@ -416,6 +416,7 @@ func (m *Engine) Stop() error { return nil }
 
 func (m *Engine) Provision(ctx caddy.Context) error {
 	m.log = ctx.Logger(m)
+	database.SetFileSystems(ctx.FileSystems())
 
 	pendingMu.Lock()
 	p := pending
@@ -564,7 +565,12 @@ func (m *Engine) openSite(ctx context.Context, name string, defaults EngineConfi
 			r.close(m.log)
 			return nil, fmt.Errorf("temp: migrate: %w", err)
 		}
-		applyErr := database.ApplyConn(ctx, conn, os.DirFS(scratch.MigrateDir), ".", database.ScratchAttachName())
+		fsys, migDir, err := database.ResolvePath(scratch.MigrateDir)
+		if err != nil {
+			r.close(m.log)
+			return nil, fmt.Errorf("temp: migrate dir %q: %w", scratch.MigrateDir, err)
+		}
+		applyErr := database.ApplyConn(ctx, conn, fsys, migDir, database.ScratchAttachName())
 		conn.Close()
 		if applyErr != nil {
 			r.close(m.log)
