@@ -420,7 +420,12 @@ func (c *Cluster) WriteStmt(ctx context.Context, schema, sqlText string, args []
 }
 
 func queryRows(ctx context.Context, db *sql.DB, sqlText string, args []any) ([]map[string]any, error) {
-	rows, err := db.QueryContext(ctx, sqlText, args...)
+	stmt, err := db.PrepareContext(ctx, sqlText)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -430,7 +435,12 @@ func queryRows(ctx context.Context, db *sql.DB, sqlText string, args []any) ([]m
 
 func execDirect(ctx context.Context, db *sql.DB, sqlText string, args []any, returnsRows bool) (*BatchResult, error) {
 	if returnsRows {
-		rows, err := db.QueryContext(ctx, sqlText, args...)
+		stmt, err := db.PrepareContext(ctx, sqlText)
+		if err != nil {
+			return nil, err
+		}
+		defer stmt.Close()
+		rows, err := stmt.QueryContext(ctx, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -441,7 +451,12 @@ func execDirect(ctx context.Context, db *sql.DB, sqlText string, args []any, ret
 		}
 		return &BatchResult{Rows: data, HasRows: true}, nil
 	}
-	res, err := db.ExecContext(ctx, sqlText, args...)
+	stmt, err := db.PrepareContext(ctx, sqlText)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	res, err := stmt.ExecContext(ctx, args...)
 	if err != nil {
 		return nil, err
 	}
