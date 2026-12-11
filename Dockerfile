@@ -37,7 +37,6 @@ RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=linux \
     xcaddy build \
     --with github.com/frinknet/caddy-sqlite \
-    --with github.com/frinknet/caddy-graphql \
     --replace github.com/frinknet/caddy-sqlite=/src \
     --output /out/caddy
 
