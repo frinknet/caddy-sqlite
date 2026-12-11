@@ -987,6 +987,11 @@ sh test/e2e.sh                   # runs the end-to-end suite against that image
 DURATION=5 WORKERS=50 sh test/load.sh   # load test against that image
 ```
 
+With `-tags caddygraphql`, `pkg/plugin/graphql.go` compiles and registers a
+`graphql.backends.sqlite` Caddy module (module ID `graphql.backends.sqlite`)
+that caddy-graphql can borrow the pool through. Without the tag the file is
+excluded and `caddy-sqlite` builds and runs exactly as today.
+
 ## Known caveats
 
 1. **No `use`, and no unqualified tables.** Every query names its schema, and

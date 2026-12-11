@@ -283,6 +283,21 @@ func (c *Cluster) GenFor(schema string) uint64 { return c.genFor(schema).Load() 
 // backups and optimization run against each file on its own handle.
 func (c *Cluster) Anchor() *sql.DB { return c.anchor }
 
+// CanonicalSchema resolves a schema name to its declared spelling, matching
+// the way SQLite compares schema names: case-insensitively. The scratch
+// schema is always available, whatever its case.
+func (c *Cluster) CanonicalSchema(name string) (string, bool) {
+	if strings.EqualFold(name, ScratchSchema) {
+		return ScratchSchema, true
+	}
+	for k := range c.perDB {
+		if strings.EqualFold(k, name) {
+			return k, true
+		}
+	}
+	return "", false
+}
+
 // Writable reports whether a schema accepts writes.
 func (c *Cluster) Writable(schema string) bool {
 	c.mu.Lock()

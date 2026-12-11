@@ -561,3 +561,50 @@ func TestClusterWithoutScratchHasNoTemp(t *testing.T) {
 		t.Fatal("a cluster with no temp block must have no scratch schema")
 	}
 }
+
+func TestClusterCanonicalSchema(t *testing.T) {
+	dir := t.TempDir()
+	appPath := filepath.Join(dir, "app.db")
+	mediaPath := filepath.Join(dir, "media.db")
+	db := openFile(t, appPath)
+	db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY)`)
+	db.Close()
+	media := openFile(t, mediaPath)
+	media.Exec(`CREATE TABLE assets (id INTEGER PRIMARY KEY)`)
+	media.Close()
+
+	c, err := OpenCluster(context.Background(),
+		[]Attach{{Schema: "app", Path: appPath}, {Schema: "media", Path: mediaPath}},
+		[]string{"app", "media"},
+		Profile{},
+		map[string]Profile{
+			"app":   {},
+			"media": {},
+		})
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+	defer c.Close()
+
+	// Declared names resolve case-insensitively.
+	for _, want := range []string{"app", "media"} {
+		if got, ok := c.CanonicalSchema(strings.ToUpper(want)); !ok || got != want {
+			t.Fatalf("CanonicalSchema(%q) = (%q, %v), want (%q, true)", strings.ToUpper(want), got, ok, want)
+		}
+	}
+	// Exact case still resolves.
+	if got, ok := c.CanonicalSchema("app"); !ok || got != "app" {
+		t.Fatalf("CanonicalSchema(%q) = (%q, %v), want (%q, true)", "app", got, ok, "app")
+	}
+	// The scratch schema is always available, whatever its case.
+	if got, ok := c.CanonicalSchema(ScratchSchema); !ok || got != ScratchSchema {
+		t.Fatalf("CanonicalSchema(%q) = (%q, %v), want (%q, true)", ScratchSchema, got, ok, ScratchSchema)
+	}
+	if got, ok := c.CanonicalSchema("TEMP"); !ok || got != ScratchSchema {
+		t.Fatalf("CanonicalSchema(%q) = (%q, %v), want (%q, true)", "TEMP", got, ok, ScratchSchema)
+	}
+	// Unknown names are not resolvable.
+	if got, ok := c.CanonicalSchema("nope"); ok || got != "" {
+		t.Fatalf("CanonicalSchema(%q) = (%q, %v), want (%q, false)", "nope", got, ok, "")
+	}
+}

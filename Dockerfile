@@ -34,9 +34,11 @@ RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
 
 RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
     --mount=type=cache,id=gobuild,target=/root/.cache/go-build \
+    XCADDY_GO_BUILD_FLAGS="-tags=caddygraphql" \
     CGO_ENABLED=0 GOOS=linux \
     xcaddy build \
     --with github.com/frinknet/caddy-sqlite \
+    --with github.com/frinknet/caddy-graphql \
     --replace github.com/frinknet/caddy-sqlite=/src \
     --output /out/caddy
 
