@@ -26,7 +26,7 @@ DURATION="${DURATION:-5}"
 WORKERS="${WORKERS:-50}"
 
 cleanup() {
-	docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
+	docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 	rm -rf "$TMP"
 }
 trap cleanup EXIT

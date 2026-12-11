@@ -1,5 +1,3 @@
-//go:build caddygraphql
-
 package plugin
 
 import (

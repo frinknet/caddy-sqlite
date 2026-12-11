@@ -13,7 +13,7 @@ PASS=0
 FAIL=0
 
 cleanup() {
-	docker rm -f "$CONTAINER_NAME" "$DEFAULT_NAME" 2>/dev/null || true
+	docker rm -f "$CONTAINER_NAME" "$DEFAULT_NAME" >/dev/null 2>&1 || true
 	rm -rf "$TMP"
 }
 trap cleanup EXIT

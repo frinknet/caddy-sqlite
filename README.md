@@ -987,10 +987,7 @@ sh test/e2e.sh                   # runs the end-to-end suite against that image
 DURATION=5 WORKERS=50 sh test/load.sh   # load test against that image
 ```
 
-With `-tags caddygraphql`, `pkg/plugin/graphql.go` compiles and registers a
-`graphql.backends.sqlite` Caddy module (module ID `graphql.backends.sqlite`)
-that caddy-graphql can borrow the pool through. Without the tag the file is
-excluded and `caddy-sqlite` builds and runs exactly as today.
+Caddy builds with `--with github.com/frinknet/caddy-graphql --with github.com/frinknet/caddy-sqlite` expose a `graphql.backends.sqlite` module (module ID `graphql.backends.sqlite`) that caddy-graphql auto-discovers through `ctx.LoadModule`. No Go build tag is needed: `pkg/plugin/graphql.go` always compiles, and `caddy-sqlite`'s `go.mod` requires `caddy-graphql`. Without `--with github.com/frinknet/caddy-graphql`, caddy-sqlite still builds and runs exactly as today.
 
 ## Known caveats
 
